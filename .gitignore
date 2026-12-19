@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Node
+node_modules/
+dist/
+coverage/
+
+# Environment / local state
+.env
+.env.local
+.aws-sam/
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
