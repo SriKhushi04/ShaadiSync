@@ -1,7 +1,10 @@
-"""Plain-Python data models and parsers for ShaadiSync.
+"""Strict Pydantic v2 data models and parsers for the ShaadiSync solver core.
 
-This module intentionally has zero OR-Tools dependencies so precheck.py
-and validator.py stay completely independent from the solver.
+Intentionally contains ZERO OR-Tools imports so diagnostics and independent
+validation remain completely decoupled from the CP-SAT solver.
+
+Approved contract addition:
+- `Table.draught_exposed: bool` (required) represents explicit draught exposure.
 """
 
 from __future__ import annotations
@@ -9,140 +12,19 @@ from __future__ import annotations
 import csv
 import io
 import json
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Literal
 
-VALID_ZONES = frozenset({"warm", "normal", "cold"})
-VALID_RSVP = frozenset({"confirmed", "cancelled", "pending"})
-VALID_ARRIVAL = frozenset({"not_arrived", "checked_in", "seated", "locked"})
-VALID_REL_TYPES = frozenset({"conflict", "caregiver", "friends"})
-MOVE_COSTS = {
-    "not_arrived": 1,
-    "checked_in": 5,
-    "seated": 10,
-}
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+Zone = Literal["warm", "normal", "cold"]
+RsvpStatus = Literal["confirmed", "cancelled", "pending"]
+ArrivalState = Literal["not_arrived", "checked_in", "seated", "locked"]
+RelationshipType = Literal["conflict", "caregiver", "friends"]
+SolverStatus = Literal["OPTIMAL", "FEASIBLE", "INFEASIBLE", "UNKNOWN", "MODEL_INVALID"]
 
-def parse_bool(value: object) -> bool:
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return False
-    text = str(value).strip().lower()
-    if text in {"true", "1", "yes", "y"}:
-        return True
-    if text in {"false", "0", "no", "n", ""}:
-        return False
-    raise ValueError(f"Invalid boolean value: {value!r}")
-
-
-@dataclass(frozen=True)
-class Guest:
-    guest_id: str
-    family_id: str
-    rsvp: str
-    warmth_required: bool
-    avoid_draught: bool
-    wheelchair_required: bool
-    caregiver_id: str | None
-    locked_table: str | None
-    arrival_state: str
-
-    @property
-    def is_confirmed(self) -> bool:
-        return self.rsvp == "confirmed"
-
-    @property
-    def is_locked_state(self) -> bool:
-        return bool(self.locked_table) or self.arrival_state == "locked"
-
-
-@dataclass(frozen=True)
-class Heater:
-    heater_id: str
-    working: bool
-
-
-@dataclass(frozen=True)
-class Table:
-    table_id: str
-    x: float
-    y: float
-    zone: str
-    capacity: int
-    wheelchair_slots: int
-    route_verified: bool
-    heater_id: str | None
-    active: bool
-    approved: bool
-
-
-@dataclass(frozen=True)
-class Venue:
-    venue_id: str
-    heaters: dict[str, Heater]
-    tables: dict[str, Table]
-
-    def heater_working(self, table: Table) -> bool:
-        if not table.heater_id:
-            return False
-        heater = self.heaters.get(table.heater_id)
-        return bool(heater and heater.working)
-
-    def is_table_usable(self, table: Table) -> bool:
-        return table.active and table.approved and table.capacity > 0
-
-    def is_table_warm_working(self, table: Table) -> bool:
-        return (
-            self.is_table_usable(table)
-            and table.zone == "warm"
-            and self.heater_working(table)
-        )
-
-    def verified_wheelchair_slots(self, table: Table) -> int:
-        if not self.is_table_usable(table) or not table.route_verified:
-            return 0
-        return max(0, min(table.wheelchair_slots, table.capacity))
-
-    def is_table_draughty(self, table: Table) -> bool:
-        if table.zone == "cold":
-            return True
-        if table.heater_id and table.heater_id in self.heaters:
-            if not self.heaters[table.heater_id].working:
-                return True
-        return False
-
-
-@dataclass(frozen=True)
-class Relationship:
-    a: str
-    b: str
-    type: str
-    mandatory: bool
-    weight: int
-
-
-@dataclass(frozen=True)
-class EventInput:
-    guests: list[Guest]
-    venue: Venue
-    relationships: list[Relationship]
-    input_version: int = 1
-    previous_assignments: dict[str, str] | None = None
-
-    @property
-    def confirmed_guests(self) -> list[Guest]:
-        return [g for g in self.guests if g.is_confirmed]
-
-    @property
-    def guest_map(self) -> dict[str, Guest]:
-        return {g.guest_id: g for g in self.guests}
-
-
-def parse_guests_csv(csv_text: str) -> list[Guest]:
-    reader = csv.DictReader(io.StringIO(csv_text.strip()))
-    required = {
+REQUIRED_GUEST_COLUMNS = frozenset(
+    {
         "guest_id",
         "family_id",
         "rsvp",
@@ -153,156 +35,292 @@ def parse_guests_csv(csv_text: str) -> list[Guest]:
         "locked_table",
         "arrival_state",
     }
-    if not reader.fieldnames:
-        raise ValueError("guests.csv is empty or missing header row")
-    missing = required - {name.strip() for name in reader.fieldnames}
-    if missing:
-        raise ValueError(f"guests.csv missing required columns: {sorted(missing)}")
+)
 
-    guests: list[Guest] = []
-    for row in reader:
-        gid = (row.get("guest_id") or "").strip()
-        if not gid:
-            continue
-        rsvp = (row.get("rsvp") or "").strip().lower()
-        if rsvp not in VALID_RSVP:
-            raise ValueError(f"Invalid rsvp={rsvp!r} for guest {gid}")
-        arrival = (row.get("arrival_state") or "not_arrived").strip().lower()
-        if arrival not in VALID_ARRIVAL:
-            raise ValueError(f"Invalid arrival_state={arrival!r} for guest {gid}")
-        caregiver = (row.get("caregiver_id") or "").strip() or None
-        locked = (row.get("locked_table") or "").strip() or None
-        guests.append(
-            Guest(
-                guest_id=gid,
-                family_id=(row.get("family_id") or "").strip() or gid,
-                rsvp=rsvp,
-                warmth_required=parse_bool(row.get("warmth_required")),
-                avoid_draught=parse_bool(row.get("avoid_draught")),
-                wheelchair_required=parse_bool(row.get("wheelchair_required")),
-                caregiver_id=caregiver,
-                locked_table=locked,
-                arrival_state=arrival,
+
+def parse_bool_strict(value: str | bool | None, field_name: str, row_id: str) -> bool:
+    """Strictly parse boolean CSV tokens without silently coercing malformed strings."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        raise ValueError(f"Guest {row_id}: field '{field_name}' is missing")
+    text = str(value).strip().lower()
+    if text in {"true", "1", "yes"}:
+        return True
+    if text in {"false", "0", "no"}:
+        return False
+    raise ValueError(f"Guest {row_id}: invalid boolean value {value!r} for '{field_name}'")
+
+
+class Guest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    guest_id: str = Field(min_length=1)
+    family_id: str = Field(min_length=1)
+    rsvp: RsvpStatus
+    warmth_required: bool
+    avoid_draught: bool
+    wheelchair_required: bool
+    caregiver_id: str | None = None
+    locked_table: str | None = None
+    arrival_state: ArrivalState
+
+    @field_validator("guest_id", "family_id", mode="before")
+    @classmethod
+    def _strip_required_str(cls, v: object) -> object:
+        if isinstance(v, str):
+            return v.strip()
+        return v
+
+    @field_validator("caregiver_id", "locked_table", mode="before")
+    @classmethod
+    def _empty_to_none(cls, v: object) -> object:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            stripped = v.strip()
+            return stripped if stripped else None
+        return v
+
+    @property
+    def is_confirmed(self) -> bool:
+        return self.rsvp == "confirmed"
+
+
+class Heater(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    heater_id: str = Field(min_length=1)
+    working: bool
+
+    @field_validator("heater_id", mode="before")
+    @classmethod
+    def _strip_id(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
+
+
+class Table(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    table_id: str = Field(min_length=1)
+    x: float
+    y: float
+    zone: Zone
+    capacity: int = Field(ge=0)
+    wheelchair_slots: int = Field(ge=0)
+    route_verified: bool
+    draught_exposed: bool
+    heater_id: str | None = None
+    active: bool
+    approved: bool
+
+    @field_validator("table_id", mode="before")
+    @classmethod
+    def _strip_id(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def _int_coords_to_float(cls, v: object) -> object:
+        # JSON integers like 90 are valid coordinates for float fields under strict mode
+        if isinstance(v, int) and not isinstance(v, bool):
+            return float(v)
+        return v
+
+    @field_validator("heater_id", mode="before")
+    @classmethod
+    def _empty_heater_to_none(cls, v: object) -> object:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            stripped = v.strip()
+            return stripped if stripped else None
+        return v
+
+    @model_validator(mode="after")
+    def _check_slots_within_capacity(self) -> "Table":
+        if self.wheelchair_slots > self.capacity:
+            raise ValueError(
+                f"Table {self.table_id}: wheelchair_slots ({self.wheelchair_slots}) "
+                f"cannot exceed capacity ({self.capacity})"
             )
-        )
-    return guests
+        return self
 
 
-def parse_venue(data: dict) -> Venue:
-    venue_id = str(data.get("venue_id") or "").strip()
-    if not venue_id:
-        raise ValueError("venue.json missing required venue_id")
+class Venue(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
 
-    heaters: dict[str, Heater] = {}
-    for h in data.get("heaters", []):
-        hid = str(h.get("heater_id") or "").strip()
-        if not hid:
-            raise ValueError("heater missing heater_id")
-        if hid in heaters:
-            raise ValueError(f"Duplicate heater_id: {hid}")
-        heaters[hid] = Heater(heater_id=hid, working=parse_bool(h.get("working")))
+    venue_id: str = Field(min_length=1)
+    heaters: list[Heater]
+    tables: list[Table]
 
-    tables: dict[str, Table] = {}
-    for t in data.get("tables", []):
-        tid = str(t.get("table_id") or "").strip()
-        if not tid:
-            raise ValueError("table missing table_id")
-        if tid in tables:
-            raise ValueError(f"Duplicate table_id: {tid}")
-        zone = str(t.get("zone") or "").strip().lower()
-        if zone not in VALID_ZONES:
-            raise ValueError(f"Invalid zone={zone!r} for table {tid}")
-        capacity = int(t.get("capacity", 0))
-        wc_slots = int(t.get("wheelchair_slots", 0))
-        if capacity < 0:
-            raise ValueError(f"Negative capacity for table {tid}")
-        if wc_slots < 0:
-            raise ValueError(f"Negative wheelchair_slots for table {tid}")
-        heater_id = t.get("heater_id")
-        heater_id = str(heater_id).strip() if heater_id else None
-        tables[tid] = Table(
-            table_id=tid,
-            x=float(t.get("x", 0)),
-            y=float(t.get("y", 0)),
-            zone=zone,
-            capacity=capacity,
-            wheelchair_slots=wc_slots,
-            route_verified=parse_bool(t.get("route_verified")),
-            heater_id=heater_id,
-            active=parse_bool(t.get("active", True)),
-            approved=parse_bool(t.get("approved", True)),
-        )
+    @field_validator("venue_id", mode="before")
+    @classmethod
+    def _strip_venue_id(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
 
-    return Venue(venue_id=venue_id, heaters=heaters, tables=tables)
+    @model_validator(mode="after")
+    def _check_unique_ids_and_heater_refs(self) -> "Venue":
+        heater_ids: set[str] = set()
+        for h in self.heaters:
+            if h.heater_id in heater_ids:
+                raise ValueError(f"Duplicate heater_id in venue {self.venue_id}: {h.heater_id}")
+            heater_ids.add(h.heater_id)
 
+        table_ids: set[str] = set()
+        for t in self.tables:
+            if t.table_id in table_ids:
+                raise ValueError(f"Duplicate table_id in venue {self.venue_id}: {t.table_id}")
+            table_ids.add(t.table_id)
+            if t.heater_id is not None and t.heater_id not in heater_ids:
+                raise ValueError(
+                    f"Table {t.table_id} references unknown heater_id '{t.heater_id}' "
+                    f"in venue {self.venue_id}"
+                )
+        return self
 
-def parse_relationships(items: Iterable[dict]) -> list[Relationship]:
-    rels: list[Relationship] = []
-    for item in items:
-        a = str(item.get("a") or "").strip()
-        b = str(item.get("b") or "").strip()
-        rtype = str(item.get("type") or "").strip().lower()
-        if not a or not b:
-            raise ValueError("relationship missing endpoint a or b")
-        if rtype not in VALID_REL_TYPES:
-            raise ValueError(f"Invalid relationship type={rtype!r} for ({a}, {b})")
-        mandatory = parse_bool(item.get("mandatory", rtype != "friends"))
-        weight = int(item.get("weight", 1))
-        rels.append(Relationship(a=a, b=b, type=rtype, mandatory=mandatory, weight=weight))
-    return rels
+    def heater_map(self) -> dict[str, Heater]:
+        return {h.heater_id: h for h in self.heaters}
 
+    def table_map(self) -> dict[str, Table]:
+        return {t.table_id: t for t in self.tables}
 
-def load_event_from_dir(
-    data_dir: Path,
-    input_version: int = 1,
-    previous_assignments: dict[str, str] | None = None,
-) -> EventInput:
-    guests = parse_guests_csv((data_dir / "guests.csv").read_text(encoding="utf-8"))
-    venue = parse_venue(json.loads((data_dir / "venue.json").read_text(encoding="utf-8")))
-    relationships = parse_relationships(
-        json.loads((data_dir / "relationships.json").read_text(encoding="utf-8"))
-    )
-    return EventInput(
-        guests=guests,
-        venue=venue,
-        relationships=relationships,
-        input_version=input_version,
-        previous_assignments=previous_assignments,
-    )
+    def heater_working(self, table: Table) -> bool:
+        if table.heater_id is None:
+            return False
+        heater = self.heater_map().get(table.heater_id)
+        return bool(heater and heater.working)
+
+    def is_table_usable(self, table: Table) -> bool:
+        return table.active and table.approved and table.capacity > 0
+
+    def is_table_warm_working(self, table: Table) -> bool:
+        return self.is_table_usable(table) and table.zone == "warm" and self.heater_working(table)
+
+    def verified_wheelchair_slots(self, table: Table) -> int:
+        if not self.is_table_usable(table) or not table.route_verified:
+            return 0
+        return table.wheelchair_slots
+
+    def is_table_draughty(self, table: Table) -> bool:
+        """Approved rule: draught_exposed == True OR assigned heater working == False."""
+        if table.draught_exposed:
+            return True
+        if table.heater_id is not None:
+            heater = self.heater_map().get(table.heater_id)
+            if heater is not None and not heater.working:
+                return True
+        return False
 
 
-def load_event_from_payload(payload: dict) -> EventInput:
-    guests = parse_guests_csv(payload["guests_csv"])
-    venue = parse_venue(payload["venue"])
-    relationships = parse_relationships(payload.get("relationships", []))
-    prev = payload.get("previous_assignments")
-    return EventInput(
-        guests=guests,
-        venue=venue,
-        relationships=relationships,
-        input_version=int(payload.get("input_version", 1)),
-        previous_assignments=dict(prev) if isinstance(prev, dict) else None,
-    )
+class Relationship(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    a: str = Field(min_length=1)
+    b: str = Field(min_length=1)
+    type: RelationshipType
+    mandatory: bool
+    weight: int = Field(ge=0)
+
+    @field_validator("a", "b", mode="before")
+    @classmethod
+    def _strip_endpoint(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
+
+    @model_validator(mode="after")
+    def _no_self_loop(self) -> "Relationship":
+        if self.a == self.b:
+            raise ValueError(f"Relationship ({self.a}, {self.b}) cannot reference the same guest twice")
+        return self
+
+
+class EventInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    guests: list[Guest]
+    venue: Venue
+    relationships: list[Relationship] = Field(default_factory=list)
+    input_version: int = Field(default=1, ge=1)
+
+    @model_validator(mode="after")
+    def _check_cross_references(self) -> "EventInput":
+        guest_ids: set[str] = set()
+        for g in self.guests:
+            if g.guest_id in guest_ids:
+                raise ValueError(f"Duplicate guest_id: {g.guest_id}")
+            guest_ids.add(g.guest_id)
+
+        table_ids = {t.table_id for t in self.venue.tables}
+
+        for g in self.guests:
+            if g.caregiver_id is not None:
+                if g.caregiver_id == g.guest_id:
+                    raise ValueError(f"Guest {g.guest_id} cannot list themselves as caregiver_id")
+                if g.caregiver_id not in guest_ids:
+                    raise ValueError(
+                        f"Guest {g.guest_id} references unknown caregiver_id '{g.caregiver_id}'"
+                    )
+            if g.locked_table is not None and g.locked_table not in table_ids:
+                raise ValueError(
+                    f"Guest {g.guest_id} references unknown locked_table '{g.locked_table}'"
+                )
+
+        for rel in self.relationships:
+            if rel.a not in guest_ids:
+                raise ValueError(
+                    f"Relationship ({rel.a}, {rel.b}, {rel.type}) references unknown guest '{rel.a}'"
+                )
+            if rel.b not in guest_ids:
+                raise ValueError(
+                    f"Relationship ({rel.a}, {rel.b}, {rel.type}) references unknown guest '{rel.b}'"
+                )
+        return self
+
+    @property
+    def confirmed_guests(self) -> list[Guest]:
+        return [g for g in self.guests if g.is_confirmed]
+
+    def guest_map(self) -> dict[str, Guest]:
+        return {g.guest_id: g for g in self.guests}
+
+
+class ShortageItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    category: str
+    required: int
+    available: int
+    short_by: int
+    necessary: bool = True
+    message: str
+
+
+class SolverResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    assignments: dict[str, str]
+    solver_status: SolverStatus
+    metrics: dict
+    input_version: int = Field(ge=1)
+    plan_version: int = Field(ge=1)
+    validated: bool
+    shortages: list[ShortageItem] = Field(default_factory=list)
+    validation_errors: list[str] = Field(default_factory=list)
 
 
 def extract_caregiver_pairs(event: EventInput) -> list[tuple[str, str]]:
-    """Deduplicated hard caregiver pairs from guests.csv AND relationships.json."""
-    guest_map = event.guest_map
+    """Deduplicated mandatory caregiver pairs from guests.csv AND relationships.json."""
+    gmap = event.guest_map()
     pairs: set[tuple[str, str]] = set()
 
     for g in event.guests:
-        if g.caregiver_id and g.caregiver_id != g.guest_id:
-            if g.is_confirmed:
-                a, b = sorted((g.guest_id, g.caregiver_id))
-                pairs.add((a, b))
+        if g.caregiver_id is not None and g.is_confirmed:
+            pairs.add(tuple(sorted((g.guest_id, g.caregiver_id))))
 
     for rel in event.relationships:
-        if rel.type == "caregiver" and rel.mandatory and rel.a != rel.b:
-            ga = guest_map.get(rel.a)
-            gb = guest_map.get(rel.b)
-            if (ga and ga.is_confirmed) or (gb and gb.is_confirmed):
-                a, b = sorted((rel.a, rel.b))
-                pairs.add((a, b))
+        if rel.type == "caregiver" and rel.mandatory:
+            if gmap[rel.a].is_confirmed or gmap[rel.b].is_confirmed:
+                pairs.add(tuple(sorted((rel.a, rel.b))))
 
     return sorted(pairs)
 
@@ -313,8 +331,7 @@ def extract_conflict_pairs(event: EventInput) -> list[tuple[str, str]]:
     pairs: set[tuple[str, str]] = set()
     for rel in event.relationships:
         if rel.type == "conflict" and rel.a in confirmed_ids and rel.b in confirmed_ids:
-            if rel.a != rel.b:
-                pairs.add(tuple(sorted((rel.a, rel.b))))
+            pairs.add(tuple(sorted((rel.a, rel.b))))
     return sorted(pairs)
 
 
@@ -323,13 +340,71 @@ def extract_friend_pairs(event: EventInput) -> list[tuple[str, str, int]]:
     confirmed_ids = {g.guest_id for g in event.confirmed_guests}
     weights: dict[tuple[str, str], int] = {}
     for rel in event.relationships:
-        if rel.type == "friends" and rel.a in confirmed_ids and rel.b in confirmed_ids:
-            if rel.a != rel.b and rel.weight > 0:
-                key = tuple(sorted((rel.a, rel.b)))
-                weights[key] = weights.get(key, 0) + rel.weight
+        if rel.type == "friends" and rel.a in confirmed_ids and rel.b in confirmed_ids and rel.weight > 0:
+            key = tuple(sorted((rel.a, rel.b)))
+            weights[key] = weights.get(key, 0) + rel.weight
     return [(a, b, w) for (a, b), w in sorted(weights.items())]
 
 
-def move_cost_for_guest(guest: Guest) -> int:
-    """Return numeric move cost for movable guests; locked guests are hard-pinned."""
-    return MOVE_COSTS.get(guest.arrival_state, 1)
+def parse_guests_csv(csv_text: str) -> list[Guest]:
+    """Strictly parse guests.csv text into validated Guest models."""
+    stripped = csv_text.strip()
+    if not stripped:
+        raise ValueError("guests.csv is empty")
+
+    reader = csv.DictReader(io.StringIO(stripped))
+    if not reader.fieldnames:
+        raise ValueError("guests.csv is missing a header row")
+
+    header_set = {name.strip() for name in reader.fieldnames if name is not None}
+    missing = REQUIRED_GUEST_COLUMNS - header_set
+    if missing:
+        raise ValueError(f"guests.csv missing required columns: {sorted(missing)}")
+    extra = header_set - REQUIRED_GUEST_COLUMNS
+    if extra:
+        raise ValueError(f"guests.csv contains unexpected columns: {sorted(extra)}")
+
+    guests: list[Guest] = []
+    for row_num, row in enumerate(reader, start=2):
+        # Reject ragged rows where values overflow or underflow headers
+        if None in row:
+            raise ValueError(f"guests.csv row {row_num} has extra columns")
+        raw_gid = row.get("guest_id")
+        if raw_gid is None or not raw_gid.strip():
+            raise ValueError(f"guests.csv row {row_num} is missing guest_id")
+        gid = raw_gid.strip()
+        try:
+            guests.append(
+                Guest(
+                    guest_id=gid,
+                    family_id=(row.get("family_id") or "").strip(),
+                    rsvp=(row.get("rsvp") or "").strip().lower(),
+                    warmth_required=parse_bool_strict(row.get("warmth_required"), "warmth_required", gid),
+                    avoid_draught=parse_bool_strict(row.get("avoid_draught"), "avoid_draught", gid),
+                    wheelchair_required=parse_bool_strict(
+                        row.get("wheelchair_required"), "wheelchair_required", gid
+                    ),
+                    caregiver_id=row.get("caregiver_id"),
+                    locked_table=row.get("locked_table"),
+                    arrival_state=(row.get("arrival_state") or "").strip().lower(),
+                )
+            )
+        except ValidationError as exc:
+            raise ValueError(f"guests.csv row {row_num} (guest {gid}) invalid: {exc}") from exc
+    return guests
+
+
+def load_event_from_dir(data_dir: Path, input_version: int = 1) -> EventInput:
+    """Load and strictly validate guests.csv, venue.json, and relationships.json."""
+    guests = parse_guests_csv((data_dir / "guests.csv").read_text(encoding="utf-8"))
+    venue = Venue.model_validate(json.loads((data_dir / "venue.json").read_text(encoding="utf-8")))
+    raw_rels = json.loads((data_dir / "relationships.json").read_text(encoding="utf-8"))
+    if not isinstance(raw_rels, list):
+        raise ValueError("relationships.json must be a JSON array")
+    relationships = [Relationship.model_validate(item) for item in raw_rels]
+    return EventInput(
+        guests=guests,
+        venue=venue,
+        relationships=relationships,
+        input_version=input_version,
+    )
