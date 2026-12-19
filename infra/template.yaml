@@ -1,0 +1,160 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: ShaadiSync winter-aware wedding seating optimiser (API Gateway + Express Lambda + Python OR-Tools Solver Lambda + DynamoDB + S3)
+
+Parameters:
+  CorsOrigin:
+    Type: String
+    Default: '*'
+    Description: Allowed CORS origin (set to your AWS Amplify app URL in production)
+
+Globals:
+  Function:
+    Environment:
+      Variables:
+        EVENTS_TABLE: !Ref EventsTable
+        PLANS_BUCKET: !Ref PlansBucket
+
+Resources:
+  EventsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  PlansBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  SolverFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Async Python 3.12 OR-Tools CP-SAT seating optimiser with independent validator
+      CodeUri: ../
+      Handler: solver.handler.lambda_handler
+      Runtime: python3.12
+      MemorySize: 2048
+      Timeout: 60
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref EventsTable
+        - S3CrudPolicy:
+            BucketName: !Ref PlansBucket
+    Metadata:
+      BuildMethod: python3.12
+
+  ApiHttp:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref CorsOrigin
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Express API wrapped with serverless-http
+      CodeUri: ../api/
+      Handler: src/lambda.handler
+      Runtime: nodejs20.x
+      MemorySize: 512
+      Timeout: 15
+      Environment:
+        Variables:
+          SOLVER_FUNCTION_NAME: !Ref SolverFunction
+          CORS_ORIGIN: !Ref CorsOrigin
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref EventsTable
+        - S3CrudPolicy:
+            BucketName: !Ref PlansBucket
+        - LambdaInvokePolicy:
+            FunctionName: !Ref SolverFunction
+      Events:
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ApiHttp
+            Path: /health
+            Method: GET
+        GetInput:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ApiHttp
+            Path: /events/{id}/input
+            Method: GET
+        PutInput:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ApiHttp
+            Path: /events/{id}/input
+            Method: PUT
+        Optimize:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ApiHttp
+            Path: /events/{id}/optimize
+            Method: POST
+        Repair:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ApiHttp
+            Path: /events/{id}/repair
+            Method: POST
+        GetJob:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ApiHttp
+            Path: /jobs/{id}
+            Method: GET
+        GetLatestPlan:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ApiHttp
+            Path: /events/{id}/plans/latest
+            Method: GET
+        ApprovePlan:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ApiHttp
+            Path: /events/{id}/plans/{v}/approve
+            Method: POST
+
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway HTTP API endpoint
+    Value: !Sub 'https://${ApiHttp}.execute-api.${AWS::Region}.amazonaws.com'
+  EventsTableName:
+    Description: DynamoDB single table name
+    Value: !Ref EventsTable
+  PlansBucketName:
+    Description: S3 bucket storing large inputs and seating plans
+    Value: !Ref PlansBucket
+  SolverFunctionName:
+    Description: Async OR-Tools solver Lambda function name
+    Value: !Ref SolverFunction
