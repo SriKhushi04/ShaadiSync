@@ -1,9 +1,9 @@
-"""OR-Tools CP-SAT seating optimization solver for ShaadiSync.
+"""OR-Tools CP-SAT seating optimization and repair solver for ShaadiSync.
 
 Mathematical formulation:
 - Decision variables (sparse eligibility):
     x[g, t] in {0, 1} is created ONLY when confirmed guest `g` is eligible for
-    table `t` (active, approved, capacity > 0, matches locked_table if set,
+    table `t` (active, approved, capacity > 0, matches effective lock if set,
     warm + working heater if warmth_required, verified wheelchair slot > 0 if
     wheelchair_required).
 
@@ -18,28 +18,30 @@ Mathematical formulation:
          x[a, t] + x[b, t] <= 1   for all t in E(a) ∩ E(b)
     5. Mandatory caregiver pairs share a table:
          x[a, t] = x[b, t]        for all t in E(a) ∪ E(b) (0 if ineligible)
-    6. Locked assignments, inactive/unapproved tables, warmth/heater rules,
-       and excluded cancelled/pending guests are enforced strictly by domain
-       pruning in E(g).
+    6. Locked assignments (`locked_table`, plus `arrival_state='locked'` pinned
+       to `previous_assignments[g]` during repair), inactive/unapproved tables,
+       warmth/heater rules, and excluded cancelled/pending guests are enforced
+       strictly by domain pruning in E(g).
 
 - Lexicographic soft objectives (strict priority order, no arbitrary weights):
-    Phase 1 — Minimize unmet `avoid_draught` preferences:
-         min  sum_{g: avoid_draught(g), t: draughty(t)} x[g, t]
-       (where draughty(t) := t.draught_exposed OR heater(t).working == False).
-       Then lock: draught_expr <= opt_draught.
+  * Optimize mode:
+      1. Minimize unmet `avoid_draught`
+           min  sum_{g: avoid_draught(g), t: draughty(t)} x[g, t]
+         (draughty(t) := t.draught_exposed OR heater(t).working == False)
+      2. Maximize family cohesion (minimize family splits)
+           min  sum_{f, t} y[f, t] - |F_multi|   subject to x[g, t] <= y[f, t]
+      3. Maximize weighted friend-pair satisfaction
+           max  sum_{k, t} w_k * s[k, t]          subject to s[k,t] <= x[a,t], x[b,t]
 
-    Phase 2 — Maximize family cohesion (equivalently minimize family splits):
-         For each family `f` with >= 2 confirmed members and candidate table `t`,
-         binary y[f, t] satisfies x[g, t] <= y[f, t] for all g in f.
-         min  sum_{f, t} y[f, t] - |F_multi|
-       (equals 0 iff every multi-member family sits together at a single table).
-       Then lock: family_splits_expr <= opt_splits.
-
-    Phase 3 — Maximize weighted friend-pair satisfaction:
-         For each friend pair (a, b, w) and common eligible table t, binary
-         s[k, t] satisfies s[k, t] <= x[a, t] and s[k, t] <= x[b, t].
-         max  sum_{k, t} w_k * s[k, t].
-       (Because sum_t x[a, t] = 1, at most one s[k, t] can equal 1 per pair.)
+  * Repair mode:
+      1. Minimize weighted guest movements (not_arrived: 1, checked_in: 5,
+         seated: 10; locked guests cannot move and are hard-pinned in E(g);
+         newly confirmed late-RSVP guests incur cost 0)
+           min  sum_{g in prev} cost(g) * (1 - x[g, prev[g]])
+         (if prev[g] is no longer eligible for g, cost(g) is added as constant)
+      2. Minimize unmet `avoid_draught`
+      3. Maximize family cohesion (minimize family splits)
+      4. Maximize weighted friend-pair satisfaction
 """
 
 from __future__ import annotations
@@ -52,11 +54,14 @@ from .diagnostics import run_diagnostics
 from .models import (
     EventInput,
     ShortageItem,
+    SolverMode,
     SolverResult,
     SolverStatus,
     extract_caregiver_pairs,
     extract_conflict_pairs,
     extract_friend_pairs,
+    move_cost_for_guest,
+    resolve_effective_locks,
 )
 from .validator import validate_plan
 
@@ -105,13 +110,19 @@ def solve_event(
     seed: int = DEFAULT_SEED,
     num_workers: int = DEFAULT_NUM_WORKERS,
     plan_version: int = 1,
+    mode: SolverMode = "optimize",
+    previous_assignments: dict[str, str] | None = None,
 ) -> SolverResult:
-    """Solve seating optimization using sparse CP-SAT and validate independently."""
+    """Solve seating optimization or repair using sparse CP-SAT and validate independently."""
+    if mode not in ("optimize", "repair"):
+        raise ValueError(f"Unsupported solver mode: {mode!r}")
+
     start_time = time.monotonic()
     deadline = start_time + max(0.5, float(time_limit_seconds))
+    eff_prev = previous_assignments if mode == "repair" else None
 
     # Step 1: Necessary-condition prechecks before building CP-SAT model
-    diag = run_diagnostics(event)
+    diag = run_diagnostics(event, mode=mode, previous_assignments=eff_prev)
     if diag["has_proven_shortage"]:
         elapsed = round(time.monotonic() - start_time, 4)
         return SolverResult(
@@ -121,11 +132,13 @@ def solve_event(
                 "venue_id": event.venue.venue_id,
                 "confirmed_guests": diag["summary"]["confirmed_guests"],
                 "solver": {
+                    "mode": mode,
                     "seed": seed,
                     "num_workers": num_workers,
                     "time_limit_seconds": time_limit_seconds,
                     "elapsed_seconds": elapsed,
                     "stopped_at_diagnostics": True,
+                    "infeasibility_source": "diagnostics",
                     "phases": [],
                 },
             },
@@ -144,13 +157,15 @@ def solve_event(
     )
 
     if not confirmed:
-        check = validate_plan(event, {})
+        check = validate_plan(event, {}, mode=mode, previous_assignments=eff_prev)
         check["metrics"]["solver"] = {
+            "mode": mode,
             "seed": seed,
             "num_workers": num_workers,
             "time_limit_seconds": time_limit_seconds,
             "elapsed_seconds": round(time.monotonic() - start_time, 4),
             "stopped_at_diagnostics": False,
+            "infeasibility_source": None,
             "phases": [],
         }
         return SolverResult(
@@ -164,6 +179,10 @@ def solve_event(
             validation_errors=check["violations"],
         )
 
+    effective_locks, _ = resolve_effective_locks(
+        event, mode=mode, previous_assignments=eff_prev
+    )
+
     model = cp_model.CpModel()
 
     # Step 2: Sparse eligibility variables x[(guest_id, table_id)]
@@ -172,9 +191,10 @@ def solve_event(
     tmap = venue.table_map()
 
     for g in confirmed:
+        lock_tid = effective_locks.get(g.guest_id)
         elig: list[str] = []
         for t in usable_tables:
-            if g.locked_table is not None and t.table_id != g.locked_table:
+            if lock_tid is not None and t.table_id != lock_tid:
                 continue
             if g.warmth_required and not venue.is_table_warm_working(t):
                 continue
@@ -192,11 +212,13 @@ def solve_event(
                     "venue_id": venue.venue_id,
                     "confirmed_guests": len(confirmed),
                     "solver": {
+                        "mode": mode,
                         "seed": seed,
                         "num_workers": num_workers,
                         "time_limit_seconds": time_limit_seconds,
                         "elapsed_seconds": elapsed,
                         "stopped_at_diagnostics": False,
+                        "infeasibility_source": "domain_pruning",
                         "phases": [],
                     },
                 },
@@ -260,7 +282,25 @@ def solve_event(
                     model.Add(vb == 0)
 
     # Step 3: Build lexicographic objective expressions
-    # Priority 1: Unmet avoid_draught preferences
+    # Weighted guest movements (repair mode only)
+    move_terms = []
+    move_const = 0
+    if mode == "repair" and eff_prev:
+        for g in confirmed:
+            prev_tid = eff_prev.get(g.guest_id)
+            if not prev_tid:
+                # Newly confirmed (late RSVP) guest incurs move cost 0
+                continue
+            cost = move_cost_for_guest(g)
+            var = x.get((g.guest_id, prev_tid))
+            if var is not None:
+                move_terms.append(cost * (1 - var))
+            else:
+                # Previous table is unusable, deleted, or ineligible: guest must move
+                move_const += cost
+    move_expr = (sum(move_terms) + move_const) if (move_terms or move_const) else 0
+
+    # Unmet avoid_draught preferences
     draught_terms = [
         x[(g.guest_id, tid)]
         for g in confirmed
@@ -270,7 +310,7 @@ def solve_event(
     ]
     draught_expr = sum(draught_terms) if draught_terms else 0
 
-    # Priority 2: Family cohesion (minimize extra tables beyond 1 per multi-member family)
+    # Family cohesion (minimize extra tables beyond 1 per multi-member family)
     family_members: dict[str, list[str]] = {}
     for g in confirmed:
         family_members.setdefault(g.family_id, []).append(g.guest_id)
@@ -292,7 +332,7 @@ def solve_event(
                     model.Add(x[(gid, tid)] <= yv)
     family_splits_expr = (sum(family_y_vars) - multi_family_count) if multi_family_count else 0
 
-    # Priority 3: Weighted friend-pair satisfaction
+    # Weighted friend-pair satisfaction
     friend_terms = []
     for idx, (a, b, w) in enumerate(extract_friend_pairs(event)):
         common = sorted(set(eligible_tables[a]) & set(eligible_tables[b]))
@@ -303,11 +343,18 @@ def solve_event(
             friend_terms.append(w * sv)
     friend_expr = sum(friend_terms) if friend_terms else 0
 
-    # Step 4: Lexicographic solve across phases
-    phases: list[tuple[str, str, object, float | None]] = [
-        ("avoid_draught", "min", draught_expr, max(4.0, time_limit_seconds * 0.4)),
-        ("family_cohesion", "min", family_splits_expr, max(4.0, time_limit_seconds * 0.35)),
-    ]
+    # Step 4: Configure lexicographic phases
+    if mode == "repair":
+        phases: list[tuple[str, str, object, float | None]] = [
+            ("repair_move_cost", "min", move_expr, max(4.0, time_limit_seconds * 0.35)),
+            ("avoid_draught", "min", draught_expr, max(3.0, time_limit_seconds * 0.2)),
+            ("family_cohesion", "min", family_splits_expr, max(3.0, time_limit_seconds * 0.25)),
+        ]
+    else:
+        phases = [
+            ("avoid_draught", "min", draught_expr, max(4.0, time_limit_seconds * 0.4)),
+            ("family_cohesion", "min", family_splits_expr, max(4.0, time_limit_seconds * 0.35)),
+        ]
     if friend_terms:
         phases.append(("friend_pairs", "max", friend_expr, None))
 
@@ -374,6 +421,24 @@ def solve_event(
             if not best_x:
                 # Never treat UNKNOWN or MODEL_INVALID as proof of infeasibility
                 elapsed = round(time.monotonic() - start_time, 4)
+                shortages: list[ShortageItem] = []
+                infeas_source = None
+                if status_str == "INFEASIBLE":
+                    infeas_source = "cp_sat"
+                    shortages.append(
+                        ShortageItem(
+                            category="cp_sat_infeasible",
+                            required=len(confirmed),
+                            available=diag["summary"]["total_capacity"],
+                            short_by=0,
+                            necessary=False,
+                            message=(
+                                "CP-SAT proved no seating assignment satisfies all combined hard "
+                                "constraints (no single shortage precheck caught it; inspect "
+                                "conflicting pairs, caregiver groups, and locked tables together)."
+                            ),
+                        )
+                    )
                 return SolverResult(
                     assignments={},
                     solver_status=status_str,
@@ -381,36 +446,47 @@ def solve_event(
                         "venue_id": venue.venue_id,
                         "confirmed_guests": len(confirmed),
                         "solver": {
+                            "mode": mode,
                             "seed": seed,
                             "num_workers": num_workers,
                             "time_limit_seconds": time_limit_seconds,
                             "elapsed_seconds": elapsed,
                             "stopped_at_diagnostics": False,
+                            "infeasibility_source": infeas_source,
                             "phases": phase_log,
                         },
                     },
                     input_version=event.input_version,
                     plan_version=plan_version,
                     validated=False,
-                    shortages=[],
+                    shortages=shortages,
                     validation_errors=[],
                 )
             # Keep previous valid solution if a later soft phase did not complete
             all_optimal = False
             break
 
-    final_status: SolverStatus = "OPTIMAL" if all_optimal and last_status_str == "OPTIMAL" else "FEASIBLE"
+    final_status: SolverStatus = (
+        "OPTIMAL" if all_optimal and last_status_str == "OPTIMAL" else "FEASIBLE"
+    )
     elapsed = round(time.monotonic() - start_time, 4)
 
     # Step 5: Independent plain-Python validation (never reads CP-SAT state)
-    check = validate_plan(event, best_assignments)
+    check = validate_plan(
+        event,
+        best_assignments,
+        mode=mode,
+        previous_assignments=eff_prev,
+    )
     metrics = dict(check["metrics"])
     metrics["solver"] = {
+        "mode": mode,
         "seed": seed,
         "num_workers": num_workers,
         "time_limit_seconds": time_limit_seconds,
         "elapsed_seconds": elapsed,
         "stopped_at_diagnostics": False,
+        "infeasibility_source": None,
         "sparse_variables": len(x),
         "phases": phase_log,
     }

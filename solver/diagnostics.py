@@ -5,7 +5,8 @@ Plain Python only — ZERO OR-Tools imports.
 Each shortage returned with `necessary=True` proves a mathematically necessary
 violation of at least one hard constraint (so no feasible seating can exist).
 Diagnostics do NOT claim global infeasibility unless at least one necessary
-shortage is established.
+shortage is established. Combinatorial infeasibilities (e.g., dense conflict
+graphs or bin-packing deadlocks) are left to CP-SAT.
 """
 
 from __future__ import annotations
@@ -15,8 +16,10 @@ from collections import defaultdict, deque
 from .models import (
     EventInput,
     ShortageItem,
+    SolverMode,
     extract_caregiver_pairs,
     extract_conflict_pairs,
+    resolve_effective_locks,
 )
 
 
@@ -50,7 +53,11 @@ def _caregiver_components(
     return components
 
 
-def run_diagnostics(event: EventInput) -> dict:
+def run_diagnostics(
+    event: EventInput,
+    mode: SolverMode = "optimize",
+    previous_assignments: dict[str, str] | None = None,
+) -> dict:
     """Run necessary-condition prechecks before invoking CP-SAT.
 
     Returns:
@@ -88,6 +95,7 @@ def run_diagnostics(event: EventInput) -> dict:
 
     summary = {
         "venue_id": venue.venue_id,
+        "mode": mode,
         "confirmed_guests": total_required,
         "usable_tables": len(usable_tables),
         "total_capacity": total_capacity,
@@ -166,17 +174,45 @@ def run_diagnostics(event: EventInput) -> dict:
             )
         )
 
-    # 5. Locked assignments feasibility checks
+    # 5. Effective locked assignments (explicit locked_table + locked arrival_state in repair)
+    effective_locks, lock_conflicts = resolve_effective_locks(
+        event, mode=mode, previous_assignments=previous_assignments
+    )
+    for gid, lock_tid, prev_tid in lock_conflicts:
+        shortages.append(
+            ShortageItem(
+                category="locked_conflict_with_previous",
+                required=1,
+                available=0,
+                short_by=1,
+                necessary=True,
+                message=(
+                    f"Guest {gid} has arrival_state='locked' at previous table {prev_tid}, "
+                    f"which conflicts with locked_table {lock_tid}."
+                ),
+            )
+        )
+
     locked_counts: dict[str, int] = defaultdict(int)
     locked_wc_counts: dict[str, int] = defaultdict(int)
-    effective_locks: dict[str, str] = {}
 
-    for g in confirmed:
-        if g.locked_table is None:
+    for gid, tid in sorted(effective_locks.items()):
+        g = confirmed_map[gid]
+        table = tmap.get(tid)
+        if table is None:
+            shortages.append(
+                ShortageItem(
+                    category="locked_table_missing",
+                    required=1,
+                    available=0,
+                    short_by=1,
+                    necessary=True,
+                    message=(
+                        f"Locked guest {gid} references table {tid}, which no longer exists in venue."
+                    ),
+                )
+            )
             continue
-        tid = g.locked_table
-        effective_locks[g.guest_id] = tid
-        table = tmap[tid]
         if not venue.is_table_usable(table):
             shortages.append(
                 ShortageItem(
@@ -186,7 +222,7 @@ def run_diagnostics(event: EventInput) -> dict:
                     short_by=1,
                     necessary=True,
                     message=(
-                        f"Guest {g.guest_id} is locked to table {tid}, which is inactive or unapproved."
+                        f"Guest {gid} is locked to table {tid}, which is inactive or unapproved."
                     ),
                 )
             )
@@ -200,7 +236,7 @@ def run_diagnostics(event: EventInput) -> dict:
                     short_by=1,
                     necessary=True,
                     message=(
-                        f"Warmth-required guest {g.guest_id} is locked to table {tid}, "
+                        f"Warmth-required guest {gid} is locked to table {tid}, "
                         f"which is not a warm table with a working heater."
                     ),
                 )
@@ -214,7 +250,7 @@ def run_diagnostics(event: EventInput) -> dict:
                     short_by=1,
                     necessary=True,
                     message=(
-                        f"Wheelchair-required guest {g.guest_id} is locked to table {tid}, "
+                        f"Wheelchair-required guest {gid} is locked to table {tid}, "
                         f"which lacks a verified accessible route or wheelchair slots."
                     ),
                 )

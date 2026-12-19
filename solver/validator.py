@@ -3,7 +3,7 @@
 CRITICAL INVARIANT:
 - Must NEVER import `ortools`, `solver.py`, or inspect CP-SAT variables/state.
 - Receives ONLY the validated `EventInput` and the final `{guest_id: table_id}`
-  assignment mapping.
+  assignment mapping (plus optional `mode` and `previous_assignments` for repair).
 - Independently verifies every hard constraint and recomputes all metrics.
 """
 
@@ -13,13 +13,20 @@ from collections import defaultdict
 
 from .models import (
     EventInput,
+    SolverMode,
     extract_caregiver_pairs,
     extract_conflict_pairs,
     extract_friend_pairs,
+    move_cost_for_guest,
 )
 
 
-def validate_plan(event: EventInput, assignments: dict[str, str]) -> dict:
+def validate_plan(
+    event: EventInput,
+    assignments: dict[str, str],
+    mode: SolverMode = "optimize",
+    previous_assignments: dict[str, str] | None = None,
+) -> dict:
     """Validate an assignment map against all hard rules and recompute metrics.
 
     Returns:
@@ -42,6 +49,7 @@ def validate_plan(event: EventInput, assignments: dict[str, str]) -> dict:
     tmap = venue.table_map()
     confirmed = event.confirmed_guests
     confirmed_ids = {g.guest_id for g in confirmed}
+    prev = previous_assignments or {}
 
     # 1. Exactly one assignment per confirmed guest; no pending/cancelled/unknown guests
     for gid in sorted(confirmed_ids):
@@ -100,12 +108,20 @@ def validate_plan(event: EventInput, assignments: dict[str, str]) -> dict:
                     f"(route_verified={table.route_verified}, slots={table.wheelchair_slots})"
                 )
 
-        # Locked assignment check
+        # Locked assignment check (explicit locked_table)
         if guest.locked_table is not None and tid != guest.locked_table:
             violations.append(
                 f"Locked guest {gid} is assigned to table {tid} "
                 f"instead of locked_table {guest.locked_table}"
             )
+
+        # Locked arrival_state check during repair
+        if mode == "repair" and guest.arrival_state == "locked" and gid in prev:
+            if tid != prev[gid]:
+                violations.append(
+                    f"Locked-state guest {gid} moved from previous table {prev[gid]} "
+                    f"to {tid} during repair"
+                )
 
     # 3. Capacity and wheelchair slot counts per table
     for tid, gids in sorted(by_table.items()):
@@ -176,8 +192,26 @@ def validate_plan(event: EventInput, assignments: dict[str, str]) -> dict:
             friend_pairs_satisfied += 1
             friend_weight_satisfied += w
 
+    # 7. Recompute repair movement & newly seated metrics
+    moved_guest_ids: list[str] = []
+    newly_seated_guest_ids: list[str] = []
+    weighted_move_cost = 0
+    if previous_assignments is not None:
+        for gid in sorted(confirmed_ids):
+            tid = assignments.get(gid)
+            if not tid:
+                continue
+            if gid in prev:
+                if tid != prev[gid]:
+                    moved_guest_ids.append(gid)
+                    weighted_move_cost += move_cost_for_guest(gmap[gid])
+            else:
+                newly_seated_guest_ids.append(gid)
+
     usable_capacity = sum(t.capacity for t in venue.tables if venue.is_table_usable(t))
-    assigned_confirmed = sum(1 for gid in confirmed_ids if gid in assignments and assignments[gid] in tmap)
+    assigned_confirmed = sum(
+        1 for gid in confirmed_ids if gid in assignments and assignments[gid] in tmap
+    )
 
     metrics = {
         "venue_id": venue.venue_id,
@@ -194,6 +228,11 @@ def validate_plan(event: EventInput, assignments: dict[str, str]) -> dict:
         "friend_pairs_total": len(friend_pairs),
         "friend_weight_satisfied": friend_weight_satisfied,
         "friend_weight_total": friend_weight_total,
+        "moved_guests": len(moved_guest_ids),
+        "moved_guest_ids": moved_guest_ids,
+        "weighted_move_cost": weighted_move_cost,
+        "newly_seated_count": len(newly_seated_guest_ids),
+        "newly_seated_guest_ids": newly_seated_guest_ids,
     }
 
     return {

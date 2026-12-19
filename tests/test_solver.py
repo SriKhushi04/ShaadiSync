@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import ast
+import json
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,6 +15,7 @@ from pydantic import ValidationError
 
 from datasets.generate import generate_dataset
 from solver.diagnostics import run_diagnostics
+from solver.handler import _run_payload
 from solver.models import (
     EventInput,
     Guest,
@@ -20,6 +24,7 @@ from solver.models import (
     Table,
     Venue,
     load_event_from_dir,
+    load_event_from_payload,
 )
 from solver.solver import solve_event
 from solver.validator import validate_plan
@@ -444,3 +449,380 @@ def test_unknown_and_model_invalid_never_reported_as_infeasible(raw_status, expe
     assert res.solver_status != "INFEASIBLE"
     assert res.validated is False
     assert res.assignments == {}
+
+
+# ---------------------------------------------------------------------------
+# Optimization lexicographic preference tests
+# ---------------------------------------------------------------------------
+def test_optimize_prefers_draught_then_family_then_friends():
+    venue = Venue(
+        venue_id="v-lex",
+        heaters=[Heater(heater_id="H1", working=True)],
+        tables=[
+            Table(
+                table_id="T1", x=0, y=0, zone="normal", capacity=2,
+                wheelchair_slots=0, route_verified=True, draught_exposed=False,
+                heater_id="H1", active=True, approved=True,
+            ),
+            Table(
+                table_id="T2", x=10, y=0, zone="normal", capacity=2,
+                wheelchair_slots=0, route_verified=True, draught_exposed=False,
+                heater_id="H1", active=True, approved=True,
+            ),
+            Table(
+                table_id="T3", x=20, y=0, zone="cold", capacity=2,
+                wheelchair_slots=0, route_verified=True, draught_exposed=True,
+                heater_id=None, active=True, approved=True,
+            ),
+        ],
+    )
+    guests = [
+        _guest("G1", family_id="F1", draught=True),
+        _guest("G2", family_id="F1", draught=True),
+        _guest("G3", family_id="F2", draught=False),
+        _guest("G4", family_id="F2", draught=False),
+    ]
+    # Huge friend weight tries to pull G1 away from family/shelter — must NOT beat higher phases
+    rels = [
+        Relationship(a="G1", b="G3", type="friends", mandatory=False, weight=1000),
+    ]
+    event = EventInput(guests=guests, venue=venue, relationships=rels)
+    res = solve_event(event, time_limit_seconds=10, seed=42)
+    assert res.solver_status == "OPTIMAL"
+    assert res.validated is True
+    assert res.metrics["unmet_avoid_draught"] == 0
+    assert res.metrics["family_splits"] == 0
+    assert res.assignments["G1"] == res.assignments["G2"]
+    assert res.assignments["G3"] == res.assignments["G4"]
+    assert res.assignments["G1"] != "T3"
+
+
+# ---------------------------------------------------------------------------
+# Repair mode tests
+# ---------------------------------------------------------------------------
+def test_repair_late_rsvp_reports_newly_seated_and_zero_moves():
+    venue = _mini_venue()
+    base_guests = [
+        _guest("G1", family_id="F1", warmth=True, wc=True, arrival="seated"),
+        _guest("G2", family_id="F1", arrival="checked_in"),
+    ]
+    base_event = EventInput(guests=base_guests, venue=venue)
+    base_res = solve_event(base_event, time_limit_seconds=10, seed=42)
+    assert base_res.validated is True
+
+    updated_guests = base_guests + [
+        _guest("G3", family_id="F1", warmth=True, draught=True, arrival="not_arrived"),
+    ]
+    rep_event = EventInput(guests=updated_guests, venue=venue, input_version=2)
+    rep_res = solve_event(
+        rep_event,
+        time_limit_seconds=10,
+        seed=42,
+        mode="repair",
+        previous_assignments=base_res.assignments,
+    )
+    assert rep_res.solver_status == "OPTIMAL"
+    assert rep_res.validated is True
+    assert rep_res.metrics["moved_guests"] == 0
+    assert rep_res.metrics["weighted_move_cost"] == 0
+    assert rep_res.metrics["newly_seated_guest_ids"] == ["G3"]
+    assert rep_res.metrics["newly_seated_count"] == 1
+    assert rep_res.assignments["G3"] == "T1"
+
+
+def test_repair_heater_failure_and_arrival_state_move_costs():
+    # T1 has failed heater H2; G1 (warmth_required, seated) must move to T2 (warm, working H1).
+    # T2 is full with G2 (not_arrived=1), G3 (checked_in=5), G4 (seated=10), G5 (locked).
+    # Only G2 (cost 1) should be displaced to T3 so weighted move cost is minimal (10 + 1 = 11).
+    venue = Venue(
+        venue_id="v-move-cost",
+        heaters=[Heater(heater_id="H1", working=True), Heater(heater_id="H2", working=False)],
+        tables=[
+            Table(
+                table_id="T1", x=0, y=0, zone="warm", capacity=4,
+                wheelchair_slots=0, route_verified=True, draught_exposed=False,
+                heater_id="H2", active=True, approved=True,
+            ),
+            Table(
+                table_id="T2", x=10, y=0, zone="warm", capacity=4,
+                wheelchair_slots=0, route_verified=True, draught_exposed=False,
+                heater_id="H1", active=True, approved=True,
+            ),
+            Table(
+                table_id="T3", x=20, y=0, zone="normal", capacity=4,
+                wheelchair_slots=0, route_verified=True, draught_exposed=False,
+                heater_id="H1", active=True, approved=True,
+            ),
+        ],
+    )
+    guests = [
+        _guest("G1", family_id="F1", warmth=True, arrival="seated"),
+        _guest("G2", family_id="F2", arrival="not_arrived"),
+        _guest("G3", family_id="F3", arrival="checked_in"),
+        _guest("G4", family_id="F4", arrival="seated"),
+        _guest("G5", family_id="F5", arrival="locked"),
+    ]
+    prev = {"G1": "T1", "G2": "T2", "G3": "T2", "G4": "T2", "G5": "T2"}
+    event = EventInput(guests=guests, venue=venue, input_version=2)
+    res = solve_event(
+        event, time_limit_seconds=10, seed=42, mode="repair", previous_assignments=prev
+    )
+    assert res.solver_status == "OPTIMAL"
+    assert res.validated is True
+    assert res.assignments["G1"] == "T2"
+    assert res.assignments["G5"] == "T2"
+    assert res.assignments["G4"] == "T2"
+    assert res.assignments["G3"] == "T2"
+    assert res.assignments["G2"] != "T2"  # G2 (cost 1) displaced instead of checked_in/seated/locked
+    assert res.metrics["moved_guests"] == 2
+    assert res.metrics["moved_guest_ids"] == ["G1", "G2"]
+    assert res.metrics["weighted_move_cost"] == 11
+
+
+def test_repair_table_removal_active_false_and_deleted_table():
+    venue = Venue(
+        venue_id="v-rm",
+        heaters=[Heater(heater_id="H1", working=True)],
+        tables=[
+            Table(
+                table_id="T1", x=0, y=0, zone="normal", capacity=4,
+                wheelchair_slots=0, route_verified=True, draught_exposed=False,
+                heater_id="H1", active=False, approved=True,
+            ),
+            Table(
+                table_id="T2", x=10, y=0, zone="normal", capacity=4,
+                wheelchair_slots=0, route_verified=True, draught_exposed=False,
+                heater_id="H1", active=True, approved=True,
+            ),
+        ],
+    )
+    guests = [
+        _guest("G1", family_id="F1", arrival="checked_in"),
+        _guest("G2", family_id="F2", arrival="seated"),
+    ]
+    # G1 was at deactivated T1; G2 was at completely deleted T_OLD
+    prev = {"G1": "T1", "G2": "T_OLD"}
+    event = EventInput(guests=guests, venue=venue)
+    res = solve_event(event, time_limit_seconds=10, seed=42, mode="repair", previous_assignments=prev)
+    assert res.solver_status == "OPTIMAL"
+    assert res.validated is True
+    assert res.assignments == {"G1": "T2", "G2": "T2"}
+    assert res.metrics["weighted_move_cost"] == 15  # 5 + 10
+    assert res.metrics["moved_guest_ids"] == ["G1", "G2"]
+
+
+def test_repair_locked_guest_unusable_table_is_infeasible_not_moved():
+    venue = Venue(
+        venue_id="v-locked-fail",
+        heaters=[Heater(heater_id="H1", working=True), Heater(heater_id="H2", working=False)],
+        tables=[
+            Table(
+                table_id="T1", x=0, y=0, zone="warm", capacity=4,
+                wheelchair_slots=0, route_verified=True, draught_exposed=False,
+                heater_id="H2", active=True, approved=True,
+            ),
+            Table(
+                table_id="T2", x=10, y=0, zone="warm", capacity=4,
+                wheelchair_slots=0, route_verified=True, draught_exposed=False,
+                heater_id="H1", active=True, approved=True,
+            ),
+            Table(
+                table_id="T3", x=20, y=0, zone="normal", capacity=4,
+                wheelchair_slots=0, route_verified=True, draught_exposed=False,
+                heater_id="H1", active=False, approved=True,
+            ),
+        ],
+    )
+    guests = [
+        _guest("G1", warmth=True, arrival="locked"),  # locked at T1 whose heater H2 failed
+        _guest("G2", arrival="locked"),               # locked at deactivated T3
+    ]
+    prev = {"G1": "T1", "G2": "T3"}
+    event = EventInput(guests=guests, venue=venue)
+    res = solve_event(event, time_limit_seconds=10, seed=42, mode="repair", previous_assignments=prev)
+    assert res.solver_status == "INFEASIBLE"
+    assert res.validated is False
+    assert res.metrics["solver"]["infeasibility_source"] == "diagnostics"
+    cats = {s.category for s in res.shortages}
+    assert {"locked_warmth_violation", "locked_table_unavailable"} <= cats
+
+
+def test_repair_prioritizes_minimal_moves_over_avoid_draught():
+    # G1 has avoid_draught=True and is already seated (cost=10) at draught-exposed T1.
+    # T2 is sheltered with room. In repair mode, minimizing weighted moves comes BEFORE
+    # avoid_draught, so G1 stays at T1 (cost 0, unmet_avoid_draught 1).
+    venue = Venue(
+        venue_id="v-prio",
+        heaters=[Heater(heater_id="H1", working=True)],
+        tables=[
+            Table(
+                table_id="T1", x=0, y=0, zone="normal", capacity=4,
+                wheelchair_slots=0, route_verified=True, draught_exposed=True,
+                heater_id="H1", active=True, approved=True,
+            ),
+            Table(
+                table_id="T2", x=10, y=0, zone="normal", capacity=4,
+                wheelchair_slots=0, route_verified=True, draught_exposed=False,
+                heater_id="H1", active=True, approved=True,
+            ),
+        ],
+    )
+    event = EventInput(guests=[_guest("G1", draught=True, arrival="seated")], venue=venue)
+    res = solve_event(
+        event, time_limit_seconds=10, seed=42, mode="repair", previous_assignments={"G1": "T1"}
+    )
+    assert res.solver_status == "OPTIMAL"
+    assert res.validated is True
+    assert res.assignments["G1"] == "T1"
+    assert res.metrics["weighted_move_cost"] == 0
+    assert res.metrics["unmet_avoid_draught"] == 1
+
+
+def test_repair_locked_table_conflicts_with_previous_locked_state():
+    venue = _mini_venue()
+    event = EventInput(guests=[_guest("G1", locked="T1", arrival="locked")], venue=venue)
+    res = solve_event(
+        event, time_limit_seconds=5, seed=42, mode="repair", previous_assignments={"G1": "T3"}
+    )
+    assert res.solver_status == "INFEASIBLE"
+    assert any(s.category == "locked_conflict_with_previous" for s in res.shortages)
+
+
+# ---------------------------------------------------------------------------
+# Combinatorial CP-SAT infeasibility vs diagnostics precheck
+# ---------------------------------------------------------------------------
+def test_combinatorial_infeasibility_reported_as_cp_sat_not_precheck():
+    # 3 guests, 2 tables (plenty of seats!), triangle of conflicts -> impossible by pigeonhole
+    # but passes every simple capacity/locked/caregiver precheck.
+    venue = Venue(
+        venue_id="v-k3",
+        heaters=[Heater(heater_id="H1", working=True)],
+        tables=[
+            Table(
+                table_id="T1", x=0, y=0, zone="normal", capacity=4,
+                wheelchair_slots=0, route_verified=True, draught_exposed=False,
+                heater_id="H1", active=True, approved=True,
+            ),
+            Table(
+                table_id="T2", x=10, y=0, zone="normal", capacity=4,
+                wheelchair_slots=0, route_verified=True, draught_exposed=False,
+                heater_id="H1", active=True, approved=True,
+            ),
+        ],
+    )
+    guests = [_guest("G1"), _guest("G2"), _guest("G3")]
+    rels = [
+        Relationship(a="G1", b="G2", type="conflict", mandatory=True, weight=100),
+        Relationship(a="G2", b="G3", type="conflict", mandatory=True, weight=100),
+        Relationship(a="G1", b="G3", type="conflict", mandatory=True, weight=100),
+    ]
+    event = EventInput(guests=guests, venue=venue, relationships=rels)
+    diag = run_diagnostics(event)
+    assert diag["has_proven_shortage"] is False
+
+    res = solve_event(event, time_limit_seconds=5, seed=42)
+    assert res.solver_status == "INFEASIBLE"
+    assert res.validated is False
+    assert res.metrics["solver"]["infeasibility_source"] == "cp_sat"
+    assert any(s.category == "cp_sat_infeasible" and s.necessary is False for s in res.shortages)
+
+
+# ---------------------------------------------------------------------------
+# Corrupted solver assignment never published as validated
+# ---------------------------------------------------------------------------
+def test_solver_never_publishes_if_independent_validation_fails():
+    venue = _mini_venue()
+    event = EventInput(guests=[_guest("G1", locked="T1")], venue=venue)
+    fake_bad_validation = {
+        "valid": False,
+        "violations": ["Simulated validator failure"],
+        "metrics": {"venue_id": "v-mini"},
+    }
+    with patch("solver.solver.validate_plan", return_value=fake_bad_validation):
+        res = solve_event(event, time_limit_seconds=5, seed=42)
+    assert res.validated is False
+    assert res.solver_status == "MODEL_INVALID"
+    assert res.assignments == {}
+    assert "Simulated validator failure" in res.validation_errors
+
+
+# ---------------------------------------------------------------------------
+# Handler & payload serialization tests (optimize, repair, error handling)
+# ---------------------------------------------------------------------------
+def test_handler_payload_optimize_repair_and_error_cases():
+    payload = {
+        "guests_csv": "\n".join([
+            "guest_id,family_id,rsvp,warmth_required,avoid_draught,wheelchair_required,caregiver_id,locked_table,arrival_state",
+            "G1,F1,confirmed,true,true,true,G2,T1,seated",
+            "G2,F1,confirmed,false,false,false,,,checked_in",
+            "G3,F2,cancelled,false,false,false,,,not_arrived",
+        ]),
+        "venue": _mini_venue().model_dump(),
+        "relationships": [],
+        "input_version": 2,
+        "plan_version": 3,
+        "mode": "optimize",
+        "time_limit_seconds": 5,
+        "seed": 42,
+    }
+    ev, prev = load_event_from_payload(payload)
+    assert ev.input_version == 2
+    assert prev is None
+
+    opt_out = _run_payload(payload)
+    assert opt_out["solver_status"] == "OPTIMAL"
+    assert opt_out["validated"] is True
+    assert opt_out["input_version"] == 2
+    assert opt_out["plan_version"] == 3
+    assert set(opt_out["assignments"].keys()) == {"G1", "G2"}
+
+    # Repair via CLI stdin (exact invocation shape used by api/src/solverRunner.js)
+    rep_payload = {
+        **payload,
+        "mode": "repair",
+        "plan_version": 4,
+        "previous_assignments": opt_out["assignments"],
+    }
+    proc = subprocess.run(
+        [sys.executable, "-m", "solver.handler", "--payload-json", "-"],
+        input=json.dumps(rep_payload),
+        text=True,
+        capture_output=True,
+        cwd=str(REPO_ROOT),
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    rep_out = json.loads(proc.stdout)
+    assert rep_out["solver_status"] == "OPTIMAL"
+    assert rep_out["validated"] is True
+    assert rep_out["metrics"]["moved_guests"] == 0
+
+    # Repair missing previous_assignments returns structured error
+    bad_rep = _run_payload({**payload, "mode": "repair"})
+    assert bad_rep["validated"] is False
+    assert bad_rep["solver_status"] == "MODEL_INVALID"
+    assert "previous_assignments" in bad_rep["error"]
+
+    # Invalid JSON via CLI returns structured JSON error (exit 0 for Node runner parsing)
+    bad_json_proc = subprocess.run(
+        [sys.executable, "-m", "solver.handler", "--payload-json", "-"],
+        input="{not valid json",
+        text=True,
+        capture_output=True,
+        cwd=str(REPO_ROOT),
+        check=False,
+    )
+    assert bad_json_proc.returncode == 0
+    bad_json_out = json.loads(bad_json_proc.stdout)
+    assert bad_json_out["validated"] is False
+    assert bad_json_out["solver_status"] == "MODEL_INVALID"
+    assert "Invalid JSON" in bad_json_out["error"]
+
+    # Missing draught_exposed returns structured validation error
+    bad_venue = _mini_venue().model_dump()
+    del bad_venue["tables"][0]["draught_exposed"]
+    bad_venue_out = _run_payload({**payload, "venue": bad_venue})
+    assert bad_venue_out["validated"] is False
+    assert bad_venue_out["solver_status"] == "MODEL_INVALID"
+    assert any("draught_exposed" in e for e in bad_venue_out["validation_errors"])
+

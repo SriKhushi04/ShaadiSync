@@ -22,6 +22,13 @@ RsvpStatus = Literal["confirmed", "cancelled", "pending"]
 ArrivalState = Literal["not_arrived", "checked_in", "seated", "locked"]
 RelationshipType = Literal["conflict", "caregiver", "friends"]
 SolverStatus = Literal["OPTIMAL", "FEASIBLE", "INFEASIBLE", "UNKNOWN", "MODEL_INVALID"]
+SolverMode = Literal["optimize", "repair"]
+
+MOVE_COSTS: dict[str, int] = {
+    "not_arrived": 1,
+    "checked_in": 5,
+    "seated": 10,
+}
 
 REQUIRED_GUEST_COLUMNS = frozenset(
     {
@@ -392,6 +399,97 @@ def parse_guests_csv(csv_text: str) -> list[Guest]:
         except ValidationError as exc:
             raise ValueError(f"guests.csv row {row_num} (guest {gid}) invalid: {exc}") from exc
     return guests
+
+
+def move_cost_for_guest(guest: Guest) -> int:
+    """Return weighted move cost for movable guests; locked guests are hard-pinned."""
+    return MOVE_COSTS.get(guest.arrival_state, 1)
+
+
+def resolve_effective_locks(
+    event: EventInput,
+    mode: SolverMode = "optimize",
+    previous_assignments: dict[str, str] | None = None,
+) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
+    """Resolve hard-pinned table assignments for confirmed guests.
+
+    Returns:
+        (effective_locks, lock_conflicts)
+        where lock_conflicts holds (guest_id, locked_table, previous_table)
+        when a guest has both `locked_table` and `arrival_state='locked'`
+        pointing to different tables during repair.
+    """
+    locks: dict[str, str] = {}
+    conflicts: list[tuple[str, str, str]] = []
+    prev = previous_assignments or {}
+
+    for g in event.confirmed_guests:
+        prev_tid = prev.get(g.guest_id) if mode == "repair" else None
+        if g.locked_table is not None:
+            locks[g.guest_id] = g.locked_table
+            if mode == "repair" and g.arrival_state == "locked" and prev_tid and prev_tid != g.locked_table:
+                conflicts.append((g.guest_id, g.locked_table, prev_tid))
+        elif mode == "repair" and g.arrival_state == "locked" and prev_tid:
+            locks[g.guest_id] = prev_tid
+
+    return locks, conflicts
+
+
+def load_event_from_payload(payload: dict) -> tuple[EventInput, dict[str, str] | None]:
+    """Parse and strictly validate a JSON solver payload (API/Lambda/CLI shape).
+
+    Accepts:
+        {
+            "guests_csv": str,
+            "venue": dict,
+            "relationships": list[dict] (optional),
+            "input_version": int (optional, default 1),
+            "previous_assignments": dict[str, str] | None (optional),
+        }
+
+    Returns:
+        (EventInput, previous_assignments)
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("Payload must be a JSON object")
+    if "guests_csv" not in payload or not isinstance(payload["guests_csv"], str):
+        raise ValueError("Payload missing required string field 'guests_csv'")
+    if "venue" not in payload or not isinstance(payload["venue"], dict):
+        raise ValueError("Payload missing required object field 'venue'")
+
+    guests = parse_guests_csv(payload["guests_csv"])
+    venue = Venue.model_validate(payload["venue"])
+    raw_rels = payload.get("relationships", [])
+    if raw_rels is None:
+        raw_rels = []
+    if not isinstance(raw_rels, list):
+        raise ValueError("Payload field 'relationships' must be a JSON array")
+    relationships = [Relationship.model_validate(item) for item in raw_rels]
+
+    raw_iv = payload.get("input_version", 1)
+    if isinstance(raw_iv, bool) or not isinstance(raw_iv, int) or raw_iv < 1:
+        raise ValueError(f"Payload field 'input_version' must be a positive integer, got {raw_iv!r}")
+
+    raw_prev = payload.get("previous_assignments")
+    previous_assignments: dict[str, str] | None = None
+    if raw_prev is not None:
+        if not isinstance(raw_prev, dict):
+            raise ValueError("Payload field 'previous_assignments' must be an object or null")
+        previous_assignments = {}
+        for k, v in raw_prev.items():
+            if not isinstance(k, str) or not isinstance(v, str) or not k.strip() or not v.strip():
+                raise ValueError(
+                    f"previous_assignments entries must be non-empty strings, got {k!r}: {v!r}"
+                )
+            previous_assignments[k.strip()] = v.strip()
+
+    event = EventInput(
+        guests=guests,
+        venue=venue,
+        relationships=relationships,
+        input_version=raw_iv,
+    )
+    return event, previous_assignments
 
 
 def load_event_from_dir(data_dir: Path, input_version: int = 1) -> EventInput:
