@@ -213,9 +213,9 @@ def lambda_handler(event: dict, context=None) -> dict:
             UpdateExpression=(
                 "SET #s = :done, solver_status = :ss, validated = :val, "
                 "plan_version = :pv, shortages = :sh, validation_errors = :ve, "
-                "metrics = :m, plan_s3_key = :pk, updated_at = :now"
+                "#m = :m, plan_s3_key = :pk, updated_at = :now"
             ),
-            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeNames={"#s": "status", "#m": "metrics"},
             ExpressionAttributeValues={
                 ":done": "COMPLETED" if plan["validated"] else "FAILED",
                 ":ss": plan["solver_status"],
