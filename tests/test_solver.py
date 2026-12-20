@@ -826,3 +826,66 @@ def test_handler_payload_optimize_repair_and_error_cases():
     assert bad_venue_out["solver_status"] == "MODEL_INVALID"
     assert any("draught_exposed" in e for e in bad_venue_out["validation_errors"])
 
+
+def test_repair_cancellation_frees_seat_and_flags_orphaned_caregiver():
+    venue = Venue(
+        venue_id="v-cancel",
+        heaters=[Heater(heater_id="H1", working=True)],
+        tables=[
+            Table(
+                table_id="T1", x=0, y=0, zone="warm", capacity=2,
+                wheelchair_slots=1, route_verified=True, draught_exposed=False,
+                heater_id="H1", active=True, approved=True,
+            ),
+        ],
+    )
+    # Initial: G1 (seated, locked) + G2 (checked_in) fill T1 (2/2 seats)
+    ev1 = EventInput(
+        guests=[
+            _guest("G1", family_id="F1", arrival="locked"),
+            _guest("G2", family_id="F2", arrival="checked_in"),
+        ],
+        venue=venue,
+    )
+    opt = solve_event(ev1, time_limit_seconds=5, seed=42)
+    assert opt.validated is True
+    assert set(opt.assignments) == {"G1", "G2"}
+
+    # G2 cancels and late RSVP G3 confirms -> G3 takes freed seat with 0 moves
+    ev2 = EventInput(
+        guests=[
+            _guest("G1", family_id="F1", arrival="locked"),
+            _guest("G2", family_id="F2", rsvp="cancelled", arrival="checked_in"),
+            _guest("G3", family_id="F3", rsvp="confirmed", arrival="not_arrived"),
+        ],
+        venue=venue,
+        input_version=2,
+    )
+    rep = solve_event(
+        ev2, time_limit_seconds=5, seed=42, mode="repair", previous_assignments=opt.assignments
+    )
+    assert rep.validated is True
+    assert rep.solver_status == "OPTIMAL"
+    assert set(rep.assignments) == {"G1", "G3"}
+    assert rep.assignments["G1"] == opt.assignments["G1"]
+    assert rep.metrics["moved_guests"] == 0
+    assert rep.metrics["weighted_move_cost"] == 0
+    assert rep.metrics["newly_seated_guest_ids"] == ["G3"]
+
+    # If a confirmed guest still depends on a cancelled caregiver, repair is INFEASIBLE
+    ev_orphan = EventInput(
+        guests=[
+            _guest("G1", family_id="F1", caregiver="G2", arrival="seated"),
+            _guest("G2", family_id="F2", rsvp="cancelled", arrival="checked_in"),
+        ],
+        venue=venue,
+        input_version=3,
+    )
+    bad_rep = solve_event(
+        ev_orphan, time_limit_seconds=5, seed=42, mode="repair", previous_assignments=opt.assignments
+    )
+    assert bad_rep.validated is False
+    assert bad_rep.solver_status == "INFEASIBLE"
+    assert bad_rep.shortages
+
+
