@@ -46,10 +46,10 @@ node api/smoke.js http://127.0.0.1:3001
 
 | Evidence from the local pass | Result |
 | --- | --- |
-| Python and Node suites | 24 pytest and 15 Jest tests passed. Most Jest routes use a mocked dispatcher. |
+| Python and Node suites | 25 pytest and 17 Jest tests passed. Includes cancellation + orphaned-caregiver repair coverage and a live Node → Python → validator end-to-end Jest test. |
 | Built frontend and real HTTP workflow | Vite build passed. Smoke test exercised Express, Python and the independent validator. |
 | Browser walkthrough | Edge completed import, optimize, approve, add two guests, repair, compare, approve again and diagnose a 12-seat shortage. Narrow-window editing and keyboard selection were exercised separately. |
-| Six solver scenarios | Zero hard violations in the recorded run. Late-family repair took 2.74 s and moved 0 existing guests. Fresh optimization took 20.12 s and moved 377. See [benchmark settings](README.md#verification-and-measured-results) before quoting these numbers. |
+| Six solver scenarios | Zero hard violations in the latest run (Python 3.13.5, OR-Tools 9.15.6755). Late-family repair took 3.14 s and moved 1 existing guest (cost 1). Fresh optimization took 18.51 s and moved 383 (cost 1505). See [benchmark settings](README.md#verification-and-measured-results) before quoting these numbers. |
 
 **Demo inputs.** Use the three files from one [scenario folder](test-inputs/README.md) at a time. The 24-guest case demonstrates a late family. The 60-guest case demonstrates H01 failure. The other cases intentionally produce a shortage of two warm wheelchair positions and a shortage of 12 seats. The built-in 400-guest event comes from `datasets/`. The older `data/fixtures/winter_wedding_400/` omits the required draught flag.
 

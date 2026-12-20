@@ -1,7 +1,7 @@
 # ShaadiSync Solver Integration & Handoff Guide
 
 Canonical dataset source: `datasets/` (`guests.csv`, `venue.json`, `relationships.json`).  
-*(Legacy `data/` is kept untouched because `api/src/server.js` still references it; backend should migrate to `datasets/`.)*
+*(Local startup in `api/src/server.js` seeds directly from `datasets/`.)*
 
 ## Runtime & Dependencies
 
@@ -149,6 +149,8 @@ solver/.venv/Scripts/python.exe -m pytest -v tests/test_solver.py
 
 - `api/src/solverRunner.js` already invokes `python -m solver.handler --payload-json -` with `{guests_csv, venue, relationships, input_version, plan_version, mode, previous_assignments, time_limit_seconds, seed}` and reads `{validated, solver_status, assignments, metrics, shortages, validation_errors}` — no change needed in `solverRunner.js`.
 - **AWS Lambda (`solver.handler.lambda_handler`)** expects `{job_id, event_id, input_version, plan_version, mode, input_s3_key?, previous_plan_s3_key?, time_limit_seconds?, seed?, num_workers?}`, writes validated plans only to S3 (`events/{event_id}/plans/v{plan_version}.json`) and DynamoDB (`EVENT#{event_id}/PLAN#{v:08d}`), and updates `JOB#{job_id}/META`.
-- **Two backend/frontend follow-ups** (outside solver scope):
-  1. Switch `api/src/server.js` demo seeding from `data/fixtures/winter_wedding_400/` to `datasets/`.
-  2. Enforce `draught_exposed: bool` in `api/src/validation.js` and expose it in `frontend/src/components/TableInspector.jsx`.
+- **Resolved integration follow-ups**:
+  1. `api/src/server.js` already seeds `demo-winter` from `datasets/`.
+  2. `api/src/validation.js` already enforces `draught_exposed: bool` and accepts `relationships: null` as `[]`, matching `solver/models.py`.
+  3. `frontend/src/components/TableInspector.jsx` already exposes the `draught_exposed` toggle.
+  4. Remaining cloud deployment work (SAM build context, missing API Gateway routes, atomic `AwsStore` revisions) is tracked in [TEAM_HANDOFF.md](../TEAM_HANDOFF.md).

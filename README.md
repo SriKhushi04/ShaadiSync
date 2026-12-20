@@ -86,20 +86,20 @@ solver/.venv/Scripts/python.exe -m solver.benchmark
 node api/smoke.js http://127.0.0.1:3001
 ```
 
-Local checks passed on Windows: **24 pytest cases, 15 Jest cases, the Vite production build and the live HTTP smoke test**. The smoke script covers preview, upload, optimization, approval, stale approval rejection, late-family repair, an independently counted assignment diff, an impossible repair and retention of the prior plan. The Jest route suite mostly uses a mock dispatcher. The live test runs the real solver.
+Local checks passed on Windows: **25 pytest cases, 17 Jest cases, the Vite production build and the live HTTP smoke test** (pytest and Jest re-verified on Python 3.13.5 / OR-Tools 9.15.6755; Vite build and live HTTP smoke test from the earlier integration pass). The pytest suite now includes cancellation freeing a seat with zero existing moves and orphaned-caregiver diagnostics. The Jest suite includes a live Node → Python → validator end-to-end test covering optimize, approval, late RSVP + cancellation repair, and an infeasible repair preserving the approved plan. The smoke script covers preview, upload, optimization, approval, stale approval rejection, late-family repair, an independently counted assignment diff, an impossible repair and retention of the prior plan.
 
 Headless Edge also exercised the built UI through import, approval, adding two guests, repair, review, reapproval and the 12-seat shortage. Narrow-window checks covered search, guest edits, relationship creation, table creation and positioning, and keyboard selection. These browser checks were session runs. The test commands above cover the API, solver and production build.
 
-One local benchmark run on Intel Core i5-10300H, Python 3.13.12, OR-Tools 9.15.6755, seed 42, four workers, 20-second solve budget. Times measure wall time around the solver call. Every result below passed validation with zero hard violations.
+One local benchmark run on Python 3.13.5, OR-Tools 9.15.6755, seed 42, four workers, 20-second solve budget. Times measure wall time around the solver call. Every result below passed independent validation with zero hard violations.
 
 | Scenario | Status | Seconds | Existing guests moved | Weighted cost |
 | --- | --- | ---: | ---: | ---: |
-| Initial 400 guests | FEASIBLE | 20.06 | — | — |
-| Unchanged repair | OPTIMAL | 2.33 | 0 | 0 |
-| H01 fails | OPTIMAL | 10.28 | 24 | 36 |
-| T11 deactivated | OPTIMAL | 2.94 | 10 | 54 |
-| Late family of two, repair | OPTIMAL | 2.74 | 0 | 0 |
-| Same family, fresh optimize | FEASIBLE | 20.12 | 377 | 1477 |
+| Initial 400 guests | FEASIBLE | 20.17 | — | — |
+| Unchanged repair | OPTIMAL | 5.62 | 0 | 0 |
+| H01 fails | FEASIBLE | 16.88 | 30 | 69 |
+| T11 deactivated | OPTIMAL | 3.50 | 12 | 32 |
+| Late family of two, repair | OPTIMAL | 3.14 | 1 | 1 |
+| Same family, fresh optimize | FEASIBLE | 18.51 | 383 | 1505 |
 
 Each disruption starts from the original assignment. The final two rows use identical changed inputs. Movement is recomputed against the original plan for both. Fresh optimization has no movement objective. Parallel search and time limits can change the results on repeated runs. AWS performance is unmeasured.
 
