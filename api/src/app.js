@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const { loadDemoInput } = require('./demoDataset');
 const { parseGuests, validateEventInput } = require('./validation');
 
 function clampTimeLimit(raw) {
@@ -61,6 +62,30 @@ function createApp({ store, solverRunner }) {
       return res.json({ guests_csv, venue, relationships, guest_count, confirmed_count });
     } catch (err) {
       return res.status(400).json({ error: err.message });
+    }
+  });
+
+  // Restore original 400-guest, 42-table demo dataset and clear prior plan/approval pointers
+  app.post('/events/:id/reset', async (req, res, next) => {
+    try {
+      const eventId = req.params.id;
+      const demo = loadDemoInput();
+      const ev = await store.resetEvent(eventId, demo);
+      return res.status(200).json({
+        event_id: eventId,
+        input_version: ev.input_version,
+        latest_plan_version: 0,
+        approved_plan_version: null,
+        venue_id: demo.venue.venue_id,
+        venue: demo.venue,
+        relationships: demo.relationships,
+        guests_csv: demo.guests_csv,
+        guests: demo.guests,
+        guest_count: demo.guest_count,
+        confirmed_count: demo.confirmed_count,
+      });
+    } catch (err) {
+      return next(err);
     }
   });
 

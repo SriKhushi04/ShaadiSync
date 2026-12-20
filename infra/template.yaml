@@ -31,7 +31,7 @@ Resources:
         - AttributeName: sk
           KeyType: RANGE
       PointInTimeRecoverySpecification:
-        PointInTimeRecoveryEnabled: true
+        PointInTimeRecoveryEnabled: false
 
   PlansBucket:
     Type: AWS::S3::Bucket
@@ -121,6 +121,12 @@ Resources:
           Properties:
             ApiId: !Ref ApiHttp
             Path: /events/{id}/input/preview
+            Method: POST
+        ResetDemo:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ApiHttp
+            Path: /events/{id}/reset
             Method: POST
         Optimize:
           Type: HttpApi

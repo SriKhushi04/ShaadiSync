@@ -6,6 +6,7 @@ import {
   getJob,
   getLatestPlan,
   putEventInput,
+  resetEvent,
   triggerOptimize,
   triggerRepair,
 } from './api.js';
@@ -30,6 +31,7 @@ export default function App() {
   const [selectedTableId, setSelectedTableId] = useState(null);
   const [showLateRsvp, setShowLateRsvp] = useState(false);
   const [showUpload, setShowUpload] = useState(false);
+  const [showResetConfirm, setShowResetConfirm] = useState(false);
   const loadState = useCallback(async (signal) => {
     const inp = await getEventInput(eventId, signal);
     const latest = inp.latest_plan_version ? await getLatestPlan(eventId, signal) : null;
@@ -207,6 +209,30 @@ export default function App() {
     }
   };
 
+  const handleResetDemo = async () => {
+    setBanner(null);
+    try {
+      setSaving(true);
+      const res = await resetEvent(eventId);
+      setShowResetConfirm(false);
+      setActiveJob(null);
+      setPlan(null);
+      setShortages([]);
+      setSelectedTableId(null);
+      setEditing(null);
+      setView('Venue');
+      setEventData(res);
+      setBanner({
+        type: 'success',
+        text: `Reset "${eventId}" to the original ${res.confirmed_count} confirmed guests and ${res.venue.tables.length} tables (input v${res.input_version}). Previous seating results were cleared.`,
+      });
+    } catch (err) {
+      setBanner({ type: 'error', text: `Reset failed: ${err.message}` });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const guests = eventData?.guests ?? [];
   const guestsById = useMemo(() => new Map(guests.map((g) => [g.guest_id, g])), [guests]);
   const movedGuestIds = plan?.metrics?.moved_guest_ids || [];
@@ -281,6 +307,14 @@ export default function App() {
               className="rounded-lg border border-[#a6c1ae] bg-[#e3eee6] px-3.5 py-1.5 text-sm font-semibold text-[#103e33] hover:bg-[#e3eee6] disabled:opacity-50"
             >
               Approve plan
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowResetConfirm(true)}
+              disabled={saving || isSolving || !eventData}
+              className="rounded-lg border border-red-500/40 bg-[#ffe7da] px-3 py-1.5 text-sm font-semibold text-[#913412] hover:bg-[#ffd4bf] disabled:opacity-50"
+            >
+              Reset Demo Data
             </button>
           </div>
         </div>
@@ -408,6 +442,34 @@ export default function App() {
       </Editor>}
       {showUpload && <Editor title="Import a wedding" close={()=>setShowUpload(false)}>
         <ImportForm eventId={eventId} save={importEvent}/>
+      </Editor>}
+      {showResetConfirm && <Editor title="Reset demo data?" close={()=>setShowResetConfirm(false)}>
+        <div className="space-y-4 text-sm text-[#4c6059]">
+          <p>
+            This will discard all current uploaded changes, guest or table edits, and existing seating
+            or repair results for <strong className="text-[#103e33]">{eventId}</strong>, and restore
+            the original <strong>400 confirmed guests</strong> across <strong>42 tables</strong> (10
+            warm, 22 normal, 10 cold).
+          </p>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowResetConfirm(false)}
+              disabled={saving}
+              className="rounded-lg border border-[#c3cec4] bg-[#edf1eb] px-3 py-1.5 text-sm font-medium text-[#17473c]"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleResetDemo}
+              disabled={saving}
+              className="rounded-lg bg-[#913412] px-3.5 py-1.5 text-sm font-semibold text-white hover:bg-[#ad3513] disabled:opacity-50"
+            >
+              {saving ? 'Resetting...' : 'Confirm Reset'}
+            </button>
+          </div>
+        </div>
       </Editor>}
     </div>
   );

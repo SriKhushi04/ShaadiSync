@@ -1,23 +1,16 @@
 'use strict';
 
-const fs = require('fs');
 const path = require('path');
-const { validateEventInput } = require('./validation');
+const { loadDemoInput } = require('./demoDataset');
 
 const PORT = Number(process.env.PORT || 3001);
 
 async function seedDemoEvent(store) {
-  const fixtureDir = path.resolve(__dirname, '..', '..', 'datasets');
-  const guestsCsv = fs.readFileSync(path.join(fixtureDir, 'guests.csv'), 'utf-8');
-  const venue = JSON.parse(fs.readFileSync(path.join(fixtureDir, 'venue.json'), 'utf-8'));
-  const relationships = JSON.parse(
-    fs.readFileSync(path.join(fixtureDir, 'relationships.json'), 'utf-8')
-  );
-  const validated = validateEventInput({ guests_csv: guestsCsv, venue, relationships });
+  const validated = loadDemoInput();
   await store.putInput('demo-winter', validated);
   // eslint-disable-next-line no-console
   console.log(
-    `Seeded event "demo-winter" (${validated.confirmed_count} confirmed guests, ${venue.tables.length} tables, venue_id=${venue.venue_id})`
+    `Seeded event "demo-winter" (${validated.confirmed_count} confirmed guests, ${validated.venue.tables.length} tables, venue_id=${validated.venue.venue_id})`
   );
 }
 

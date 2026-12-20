@@ -344,8 +344,8 @@ describe('ShaadiSync API <-> Python solver end-to-end', () => {
     await new Promise((r) => server.close(r));
   });
 
-  async function waitForJob(jobId) {
-    for (let i = 0; i < 150; i++) {
+  async function waitForJob(jobId, maxPolls = 150) {
+    for (let i = 0; i < maxPolls; i++) {
       const res = await makeRequest(server, 'GET', `/jobs/${jobId}`);
       if (!['QUEUED', 'RUNNING'].includes(res.json.status)) return res.json;
       await new Promise((r) => setTimeout(r, 100));
@@ -436,5 +436,32 @@ describe('ShaadiSync API <-> Python solver end-to-end', () => {
     expect(badJob.shortages.some((s) => s.required === 4 && s.available === 3 && s.short_by === 1)).toBe(true);
     expect((await makeRequest(server, 'GET', '/events/e2e/plans/approved')).json.plan_version).toBe(v2.json.plan_version);
     expect((await makeRequest(server, 'GET', '/events/e2e/plans/latest')).json.plan_version).toBe(v2.json.plan_version);
-  }, 30000);
+
+    // Reset restores canonical 400 confirmed guests, 42 tables (10 warm, 22 normal, 10 cold), clears plans, and optimizes
+    const reset1 = await makeRequest(server, 'POST', '/events/e2e/reset', {});
+    expect(reset1.status).toBe(200);
+    expect(reset1.json.confirmed_count).toBe(400);
+    expect(reset1.json.venue.tables).toHaveLength(42);
+    expect(reset1.json.venue.tables.filter((t) => t.zone === 'warm')).toHaveLength(10);
+    expect(reset1.json.venue.tables.filter((t) => t.zone === 'normal')).toHaveLength(22);
+    expect(reset1.json.venue.tables.filter((t) => t.zone === 'cold')).toHaveLength(10);
+    expect(reset1.json.latest_plan_version).toBe(0);
+    expect(reset1.json.approved_plan_version).toBeNull();
+    expect((await makeRequest(server, 'GET', '/events/e2e/plans/latest')).status).toBe(404);
+    expect((await makeRequest(server, 'GET', '/events/e2e/plans/approved')).status).toBe(404);
+
+    // Repeated reset is safe
+    const reset2 = await makeRequest(server, 'POST', '/events/e2e/reset', {});
+    expect(reset2.status).toBe(200);
+    expect(reset2.json.confirmed_count).toBe(400);
+    expect(reset2.json.input_version).toBe(reset1.json.input_version + 1);
+
+    // Optimizer succeeds on restored 400-guest dataset
+    const resetOpt = await makeRequest(server, 'POST', '/events/e2e/optimize', { seed: 42, time_limit_seconds: 15 });
+    expect(resetOpt.status).toBe(202);
+    const resetJob = await waitForJob(resetOpt.json.job_id, 350);
+    expect(resetJob.status).toBe('COMPLETED');
+    expect(resetJob.validated).toBe(true);
+    expect(resetJob.metrics.assigned_guests).toBe(400);
+  }, 60000);
 });
