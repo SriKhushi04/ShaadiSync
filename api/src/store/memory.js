@@ -8,7 +8,7 @@ class MemoryStore {
     this.jobs = new Map();
   }
 
-  async putInput(eventId, inputBundle) {
+  async putInput(eventId, inputBundle, expectedVersion) {
     const existing = this.events.get(eventId) || {
       event_id: eventId,
       input_version: 0,
@@ -17,6 +17,7 @@ class MemoryStore {
       approved_plan_version: null,
       approved_at: null,
     };
+    if (expectedVersion !== undefined && existing.input_version !== expectedVersion) return null;
     const inputVersion = existing.input_version + 1;
     const now = new Date().toISOString();
     const updated = {
@@ -85,7 +86,13 @@ class MemoryStore {
   }
 
   async getJob(jobId) {
-    return this.jobs.get(jobId) || null;
+    const job = this.jobs.get(jobId);
+    if (!job) return null;
+    const event = this.events.get(job.event_id);
+    if (event.input_version !== job.input_version || event.latest_plan_version > job.plan_version) {
+      return { ...job, status: 'SUPERSEDED' };
+    }
+    return job;
   }
 
   async saveValidatedPlan(eventId, plan) {
@@ -101,7 +108,7 @@ class MemoryStore {
       created_at: new Date().toISOString(),
     };
     this.plans.set(`${eventId}:${plan.plan_version}`, stored);
-    if (plan.plan_version > ev.latest_plan_version) {
+    if (plan.input_version === ev.input_version && plan.plan_version > ev.latest_plan_version) {
       ev.latest_plan_version = plan.plan_version;
       ev.updated_at = new Date().toISOString();
     }

@@ -3,6 +3,8 @@
 const http = require('http');
 const { createApp } = require('../src/app');
 const { MemoryStore } = require('../src/store/memory');
+const { seedDemoEvent } = require('../src/server');
+const { createLocalSubprocessRunner } = require('../src/solverRunner');
 
 function makeRequest(server, method, urlPath, body) {
   return new Promise((resolve, reject) => {
@@ -59,6 +61,7 @@ const SAMPLE_INPUT = {
         capacity: 4,
         wheelchair_slots: 2,
         route_verified: true,
+        draught_exposed: false,
         heater_id: 'H1',
         active: true,
         approved: true,
@@ -104,6 +107,60 @@ describe('ShaadiSync API contract', () => {
     const res2 = await makeRequest(server, 'PUT', '/events/e1/input', SAMPLE_INPUT);
     expect(res2.status).toBe(200);
     expect(res2.json.input_version).toBe(2);
+  });
+
+  test('preview validates without creating or changing an event', async () => {
+    const preview = body => makeRequest(server, 'POST', '/events/e1/input/preview', body);
+    expect((await preview(SAMPLE_INPUT)).json.confirmed_count).toBe(2);
+    expect(await store.getEvent('e1')).toBeNull();
+    await makeRequest(server, 'PUT', '/events/e1/input', SAMPLE_INPUT);
+    for (const bad of [
+      { guests_csv: SAMPLE_INPUT.guests_csv.replace('G2,F1', 'G1,F1') },
+      { guests_csv: SAMPLE_INPUT.guests_csv.replace('G2,,', 'G9,,') },
+      { guests_csv: SAMPLE_INPUT.guests_csv.replace('G2,,', 'G2,T99,') },
+      { relationships: [{ a: 'G1', b: 'unknown', type: 'conflict', mandatory: true, weight: 1 }] },
+    ]) {
+      expect((await preview({ ...SAMPLE_INPUT, ...bad })).status).toBe(400);
+    }
+    expect((await store.getEvent('e1')).input_version).toBe(1);
+  });
+
+  test('missing Python fails the job without publishing a plan', async () => {
+    await store.putInput('e1', SAMPLE_INPUT);
+    const job = await store.createJob('e1', 'optimize', 1);
+    const run = createLocalSubprocessRunner({ store, pythonBin: 'shaadisync-missing-python' });
+    await run({ job, input: SAMPLE_INPUT, options: {} });
+    for (let attempt = 0; attempt < 100 && job.status !== 'FAILED'; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(job.status).toBe('FAILED');
+    expect(job.error).toMatch(/SOLVER_PYTHON/);
+    expect(await store.getLatestPlan('e1')).toBeNull();
+  });
+
+  test('demo-winter uses the current 400-guest venue', async () => {
+    await seedDemoEvent(store);
+    const { json } = await makeRequest(server, 'GET', '/events/demo-winter/input');
+    expect(json.confirmed_count).toBe(400);
+    expect(json.venue.tables).toHaveLength(42);
+    expect(json.venue.tables.every((t) => typeof t.draught_exposed === 'boolean')).toBe(true);
+  });
+
+  test.each([
+    { draught_exposed: undefined },
+    { wheelchair_slots: 5 },
+    { heater_id: 'missing' },
+    { extra: true },
+  ])('a rejected venue edit preserves the saved revision: %j', async (patch) => {
+    await makeRequest(server, 'PUT', '/events/e1/input', SAMPLE_INPUT);
+    const edit = structuredClone(SAMPLE_INPUT);
+    Object.assign(edit.venue.tables[0], patch);
+    const result = await makeRequest(server, 'PUT', '/events/e1/input', edit);
+    expect(result.status).toBe(400);
+    expect(result.json.error).toContain(Object.keys(patch)[0]);
+    const current = await makeRequest(server, 'GET', '/events/e1/input');
+    expect(current.json.input_version).toBe(1);
+    expect(current.json.venue).toEqual(SAMPLE_INPUT.venue);
   });
 
   test('POST optimize returns 202 + job id and GET /jobs/:id tracks status', async () => {
@@ -179,6 +236,70 @@ describe('ShaadiSync API contract', () => {
     expect(ok2.status).toBe(200);
     const superseded = await makeRequest(server, 'POST', '/events/e1/plans/1/approve', {});
     expect(superseded.status).toBe(409);
+  });
+
+  test('repair defaults to the approved plan even after an edit and a newer draft', async () => {
+    await makeRequest(server, 'PUT', '/events/e1/input', SAMPLE_INPUT);
+    const plan = { validated: true, solver_status: 'FEASIBLE', assignments: { G1: 'T1', G2: 'T1' } };
+    for (const version of [1, 2]) {
+      const job = await store.createJob('e1', 'optimize', version);
+      await store.saveValidatedPlan('e1', { ...plan, input_version: version, plan_version: job.plan_version });
+      if (version === 1) {
+        expect((await store.approvePlan('e1', 1)).status).toBe(200);
+        await makeRequest(server, 'PUT', '/events/e1/input', SAMPLE_INPUT);
+      }
+    }
+    const repair = (body) => makeRequest(server, 'POST', '/events/e1/repair', body);
+    expect((await repair({})).json.previous_plan_version).toBe(1);
+    expect(dispatched[0].previousPlan.plan_version).toBe(1);
+    expect((await repair({ previous_plan_version: 2 })).json.previous_plan_version).toBe(2);
+    expect((await repair({ previous_plan_version: 0 })).status).toBe(400);
+    expect((await repair({ previous_plan_version: 99 })).status).toBe(409);
+    expect((await repair({ expected_baseline_version: 2 })).status).toBe(409);
+    expect(dispatched).toHaveLength(2);
+  });
+
+  test('only one concurrent edit of the same revision succeeds', async () => {
+    const save = (version) => makeRequest(server, 'PUT', '/events/e1/input',
+      { ...SAMPLE_INPUT, expected_input_version: version });
+    expect((await save(0)).status).toBe(200);
+    const edits = await Promise.all(Array.from({ length: 24 }, () => save(1)));
+    expect(edits.filter((r) => r.status === 200)).toHaveLength(1);
+    expect(edits.filter((r) => r.status === 409)).toHaveLength(23);
+    expect((await store.getEvent('e1')).input_version).toBe(2);
+    expect((await save(-1)).status).toBe(400);
+    for (const mode of ['optimize', 'repair']) {
+      const res = await makeRequest(server, 'POST', '/events/e1/' + mode, { expected_input_version: 1 });
+      expect(res.status).toBe(409);
+    }
+    expect(dispatched).toHaveLength(0);
+  });
+
+  test('older results remain accessible without displacing the latest or approved plan', async () => {
+    await store.putInput('e1', SAMPLE_INPUT);
+    const finish = async (version) => {
+      const job = jobs[version - 1];
+      await store.saveValidatedPlan('e1', {
+        validated: true, solver_status: 'FEASIBLE', input_version: 1, plan_version: version,
+        assignments: { G1: 'T1', G2: 'T1' },
+      });
+      await store.updateJob(job.job_id, { status: 'COMPLETED', validated: true });
+    };
+    const jobs = await Promise.all([1, 2, 3, 4].map(() => store.createJob('e1', 'optimize', 1)));
+    await finish(2);
+    await store.approvePlan('e1', 2);
+    await finish(3);
+    await finish(1);
+    await store.putInput('e1', SAMPLE_INPUT);
+    await finish(4);
+    for (const [path, version] of [['latest', 3], ['approved', 2], ['1', 1], ['4', 4]]) {
+      const response = await makeRequest(server, 'GET', '/events/e1/plans/' + path);
+      expect(response.json.plan_version).toBe(version);
+    }
+    for (const job of [jobs[0], jobs[3]]) {
+      expect((await store.getJob(job.job_id)).status).toBe('SUPERSEDED');
+      expect((await store.approvePlan('e1', job.plan_version)).status).toBe(409);
+    }
   });
 
   test('repair dispatches with previous validated plan', async () => {

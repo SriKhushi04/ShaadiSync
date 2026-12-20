@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Brand } from './Landing.jsx';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   approvePlan,
   getEventInput,
@@ -12,40 +13,15 @@ import MetricsBar from './components/MetricsBar.jsx';
 import SeatingMap from './components/SeatingMap.jsx';
 import TableInspector from './components/TableInspector.jsx';
 
-const DEFAULT_EVENT_ID = 'demo-winter';
-
-function parseGuestsCsv(csvText) {
-  const lines = String(csvText || '')
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length < 2) return [];
-  const headers = lines[0].split(',').map((h) => h.trim());
-  const out = [];
-  for (let i = 1; i < lines.length; i += 1) {
-    const vals = lines[i].split(',').map((v) => v.trim());
-    const row = {};
-    headers.forEach((h, idx) => {
-      row[h] = vals[idx] || '';
-    });
-    out.push({
-      guest_id: row.guest_id,
-      family_id: row.family_id,
-      rsvp: row.rsvp,
-      warmth_required: row.warmth_required.toLowerCase() === 'true',
-      avoid_draught: row.avoid_draught.toLowerCase() === 'true',
-      wheelchair_required: row.wheelchair_required.toLowerCase() === 'true',
-      caregiver_id: row.caregiver_id,
-      locked_table: row.locked_table,
-      arrival_state: row.arrival_state,
-    });
-  }
-  return out;
-}
+import GuestList, { GuestForm } from './components/GuestList';
+import { Editor, ImportForm } from './components/Editor';
+import Review from './components/Review';
 
 export default function App() {
-  const [eventId] = useState(DEFAULT_EVENT_ID);
+  const eventId = new URLSearchParams(location.search).get('event') || 'demo-winter';
+  const [view,setView] = useState('Venue');
+  const [editing,setEditing] = useState(null);
+  const [saving,setSaving] = useState(false);
   const [eventData, setEventData] = useState(null);
   const [plan, setPlan] = useState(null);
   const [activeJob, setActiveJob] = useState(null);
@@ -54,99 +30,105 @@ export default function App() {
   const [selectedTableId, setSelectedTableId] = useState(null);
   const [showLateRsvp, setShowLateRsvp] = useState(false);
   const [showUpload, setShowUpload] = useState(false);
-  const [lateGuest, setLateGuest] = useState({
-    family_id: 'F999',
-    warmth_required: true,
-    avoid_draught: true,
-    wheelchair_required: false,
-    arrival_state: 'not_arrived',
-  });
-  const pollRef = useRef(null);
-
-  const loadState = useCallback(async () => {
-    try {
-      const inp = await getEventInput(eventId);
-      setEventData(inp);
-      try {
-        const latest = await getLatestPlan(eventId);
-        setPlan(latest);
-      } catch (err) {
-        if (err.status !== 404) throw err;
-        setPlan(null);
-      }
-    } catch (err) {
-      setBanner({ type: 'error', text: `Could not load event "${eventId}": ${err.message}` });
-    }
+  const loadState = useCallback(async (signal) => {
+    const inp = await getEventInput(eventId, signal);
+    const latest = inp.latest_plan_version ? await getLatestPlan(eventId, signal) : null;
+    if (signal?.aborted) return;
+    setEventData((prev) => prev?.input_version > inp.input_version ? prev : inp);
+    setPlan(latest);
+    return latest;
   }, [eventId]);
 
   useEffect(() => {
-    loadState();
-    return () => {
-      if (pollRef.current) clearInterval(pollRef.current);
-    };
+    const controller = new AbortController();
+    loadState(controller.signal).catch((err) => {
+      if (!controller.signal.aborted) setBanner({ type: 'error', text: err.message, reload: true });
+    });
+    return () => controller.abort();
   }, [loadState]);
 
-  const pollJob = useCallback(
-    (jobId) => {
-      if (pollRef.current) clearInterval(pollRef.current);
-      pollRef.current = setInterval(async () => {
-        try {
-          const job = await getJob(jobId);
+  const isSolving = ['QUEUED', 'RUNNING'].includes(activeJob?.status);
+  const jobId = isSolving ? activeJob.job_id : null;
+  useEffect(() => {
+    if (!jobId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer;
+    let failures = 0;
+    async function poll() {
+      try {
+        const job = await getJob(jobId, signal);
+        if (signal.aborted) return;
+        if (['QUEUED', 'RUNNING'].includes(job.status)) {
+          failures = 0;
           setActiveJob(job);
-          if (job.status === 'COMPLETED' || job.status === 'FAILED') {
-            clearInterval(pollRef.current);
-            pollRef.current = null;
-            setShortages(job.shortages || []);
-            if (job.status === 'COMPLETED' && job.validated) {
-              setBanner({
-                type: 'success',
-                text: `${job.mode === 'repair' ? 'Repair' : 'Optimization'} completed (${job.solver_status}, plan v${job.plan_version}, validated).`,
-              });
-              await loadState();
-            } else {
-              const firstMsg =
-                job.shortages?.[0]?.message ||
-                job.validation_errors?.[0] ||
-                job.error ||
-                `Solver finished with status ${job.solver_status}`;
-              setBanner({ type: 'error', text: firstMsg });
-            }
-          }
-        } catch (err) {
-          clearInterval(pollRef.current);
-          pollRef.current = null;
-          setBanner({ type: 'error', text: `Job polling failed: ${err.message}` });
+          timer = setTimeout(poll, 600);
+          return;
         }
-      }, 600);
-    },
-    [loadState]
-  );
+        if (job.status === 'COMPLETED' || job.status === 'SUPERSEDED') {
+          const latest = await loadState(signal);
+          if (signal.aborted) return;
+          if (job.status === 'SUPERSEDED' || latest?.plan_version !== job.plan_version) {
+            setBanner({ type: 'info', text: 'The event changed during this solve. Showing the current event.' });
+          } else {
+            setBanner({ type: 'success', text: `Plan v${job.plan_version} validated (${job.solver_status}).` });
+          }
+          setShortages([]);
+        } else {
+          setShortages(job.shortages || []);
+          const reason = job.validation_errors?.[0] || job.error;
+          const explanation = {
+            INFEASIBLE: 'No valid seating plan exists for these inputs.',
+            UNKNOWN: 'The solver could not confirm a plan in time. Try again.',
+            MODEL_INVALID: 'Check your inputs. ' + (reason || 'The solver rejected this plan.'),
+          };
+          setBanner({ type: 'error', text: explanation[job.solver_status] || reason || 'Solve failed. Try again.' });
+        }
+        setActiveJob(job);
+      } catch (err) {
+        if (signal.aborted) return;
+        if (err.status !== 404 && ++failures <= 3) {
+          timer = setTimeout(poll, 600 * 2 ** (failures - 1));
+          return;
+        }
+        setActiveJob((prev) => ({ ...prev, status: 'PAUSED' }));
+        setBanner({ type: 'error', text: `Could not check the job. ${err.message}`, reload: err.status === 404 });
+      }
+    }
+    poll();
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [jobId, loadState]);
 
   const pushInputUpdate = async (updatedFields, message) => {
-    if (!eventData) return;
     setBanner(null);
     const payload = {
-      guests_csv: updatedFields.guests_csv ?? eventData.guests_csv,
-      venue: updatedFields.venue ?? eventData.venue,
-      relationships: updatedFields.relationships ?? eventData.relationships,
+      expected_input_version: eventData?.input_version ?? 0,
+      guests_csv: updatedFields.guests_csv ?? eventData?.guests_csv,
+      venue: updatedFields.venue ?? eventData?.venue,
+      relationships: updatedFields.relationships ?? eventData?.relationships,
     };
     try {
+      setSaving(true);
       const res = await putEventInput(eventId, payload);
-      setEventData((prev) => ({
-        ...prev,
-        ...payload,
-        input_version: res.input_version,
-        guest_count: res.guest_count,
-        confirmed_count: res.confirmed_count,
-      }));
+      setShortages([]);
+      setEventData((prev) => prev?.input_version > res.input_version ? prev : { ...prev, ...res });
       setBanner({ type: 'info', text: `${message} (input v${res.input_version})` });
+      return true;
     } catch (err) {
-      setBanner({ type: 'error', text: err.message });
+      setBanner({ type: 'error', text: err.message, reload: err.status === 409 });
+      return false;
+    } finally {
+      setSaving(false);
     }
   };
 
   const handleToggleHeater = async (heaterId) => {
     if (!eventData) return;
+    const affected = eventData.venue.tables.filter(t=>t.heater_id === heaterId);
+    if (!window.confirm('Switch '+heaterId+' for '+affected.length+' tables? This changes the input version.')) return;
     const nextHeaters = eventData.venue.heaters.map((h) =>
       h.heater_id === heaterId ? { ...h, working: !h.working } : h
     );
@@ -168,76 +150,49 @@ export default function App() {
     );
   };
 
-  const handleAddLateRsvp = async (e) => {
-    e.preventDefault();
-    if (!eventData) return;
-    const existing = parseGuestsCsv(eventData.guests_csv);
-    const nextId = `G${String(existing.length + 1).padStart(4, '0')}`;
-    const line = [
-      nextId,
-      lateGuest.family_id || 'F999',
-      'confirmed',
-      lateGuest.warmth_required ? 'true' : 'false',
-      lateGuest.avoid_draught ? 'true' : 'false',
-      lateGuest.wheelchair_required ? 'true' : 'false',
-      '',
-      '',
-      lateGuest.arrival_state,
-    ].join(',');
-    const nextCsv = `${eventData.guests_csv.trim()}\n${line}`;
-    setShowLateRsvp(false);
-    await pushInputUpdate({ guests_csv: nextCsv }, `Added late RSVP ${nextId}`);
-  };
-
-  const handleUploadFiles = async (e) => {
-    e.preventDefault();
-    const form = e.currentTarget;
-    const csvFile = form.guestsCsv.files?.[0];
-    const venueFile = form.venueJson.files?.[0];
-    const relFile = form.relationshipsJson.files?.[0];
-    if (!csvFile || !venueFile) {
-      setBanner({ type: 'error', text: 'Please select both guests.csv and venue.json.' });
-      return;
-    }
-    try {
-      const guestsCsv = await csvFile.text();
-      const venue = JSON.parse(await venueFile.text());
-      const relationships = relFile ? JSON.parse(await relFile.text()) : [];
-      setShowUpload(false);
-      await pushInputUpdate({ guests_csv: guestsCsv, venue, relationships }, 'Uploaded new event input');
-      setPlan(null);
-      setShortages([]);
-    } catch (err) {
-      setBanner({ type: 'error', text: `Upload parse failed: ${err.message}` });
+  const addTable = async () => {
+    const { venue } = eventData;
+    const ids = new Set(venue.tables.map(t => t.table_id));
+    let number = venue.tables.length + 1;
+    while (ids.has('T'+number)) number++;
+    const table = {
+      table_id:'T'+number, x:90, y:venue.tables.reduce((y,t)=>Math.max(y,t.y),0)+125,
+      zone:'normal', capacity:10, wheelchair_slots:0, route_verified:false,
+      draught_exposed:false, active:true, approved:false, heater_id:null,
+    };
+    if (await pushInputUpdate({venue:{...venue,tables:[...venue.tables,table]}}, 'Added unapproved table')) {
+      setSelectedTableId(table.table_id);
     }
   };
 
-  const handleOptimize = async () => {
+  const importEvent = async (payload) => {
+    const id = 'wedding-' + crypto.randomUUID();
+    await putEventInput(id, { ...payload, expected_input_version: 0 });
+    location.assign('?event='+id+'#planner');
+  };
+
+  const approvedVersion = eventData?.approved_plan_version;
+  const baselineVersion = approvedVersion ?? plan?.plan_version;
+  const startSolve = async (mode) => {
     setBanner(null);
     setShortages([]);
+    setView('Venue');
+    setActiveJob({ mode, status: 'QUEUED' });
     try {
-      const job = await triggerOptimize(eventId, { time_limit_seconds: 20, seed: 42 });
+      const options = { time_limit_seconds: 20, seed: 42, expected_input_version: eventData.input_version };
+      const job = mode === 'repair'
+        ? await triggerRepair(eventId, { ...options, expected_baseline_version: baselineVersion })
+        : await triggerOptimize(eventId, options);
       setActiveJob(job);
-      pollJob(job.job_id);
     } catch (err) {
-      setBanner({ type: 'error', text: err.message });
-    }
-  };
-
-  const handleRepair = async () => {
-    setBanner(null);
-    setShortages([]);
-    try {
-      const job = await triggerRepair(eventId, { time_limit_seconds: 20, seed: 42 });
-      setActiveJob(job);
-      pollJob(job.job_id);
-    } catch (err) {
-      setBanner({ type: 'error', text: err.message });
+      setActiveJob(null);
+      setBanner({ type: 'error', text: err.message, reload: err.status === 409 });
     }
   };
 
   const handleApprove = async () => {
     if (!plan) return;
+    if (!window.confirm('Approve plan v'+plan.plan_version+' for '+eventData.confirmed_count+' confirmed guests?')) return;
     setBanner(null);
     try {
       const res = await approvePlan(eventId, plan.plan_version);
@@ -252,7 +207,7 @@ export default function App() {
     }
   };
 
-  const guests = useMemo(() => parseGuestsCsv(eventData?.guests_csv), [eventData?.guests_csv]);
+  const guests = eventData?.guests ?? [];
   const guestsById = useMemo(() => new Map(guests.map((g) => [g.guest_id, g])), [guests]);
   const movedGuestIds = plan?.metrics?.moved_guest_ids || [];
   const movedGuestSet = useMemo(() => new Set(movedGuestIds), [movedGuestIds]);
@@ -274,67 +229,58 @@ export default function App() {
     return list.sort((a, b) => a.guest_id.localeCompare(b.guest_id));
   }, [selectedTableId, plan?.assignments, guestsById]);
 
-  const isSolving = activeJob && ['QUEUED', 'RUNNING'].includes(activeJob.status);
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
-      <header className="border-b border-slate-800 bg-slate-900/90 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
-          <div>
-            <h1 className="text-lg font-bold tracking-tight text-amber-300">
-              ShaadiSync
-              <span className="ml-2 text-xs font-normal text-slate-400">
-                Winter Wedding Seating Optimiser
-              </span>
-            </h1>
-            {eventData && (
-              <p className="text-xs text-slate-400">
-                Event <span className="font-mono text-slate-200">{eventData.event_id}</span> ·{' '}
-                {eventData.confirmed_count} confirmed · {eventData.venue.tables.length} tables ·
-                input v{eventData.input_version}
-                {plan ? ` · plan v${plan.plan_version}` : ''}
-              </p>
-            )}
+    <div className="planner min-h-screen">
+      <header>
+        <div className="mx-auto max-w-7xl px-4 py-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <Brand/>
+            <a className="underline underline-offset-4" href="#home">Back to home</a>
           </div>
-
+          <div className="workspace-heading">
+            <h1>Seating planner</h1>
+            {eventData && <p>{eventData.confirmed_count} confirmed guests / {eventData.venue.tables.length} tables / Input v{eventData.input_version}{plan && ' / Plan v' + plan.plan_version}</p>}
+          </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => setShowUpload(true)}
-              className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+              className="rounded-lg border border-[#c3cec4] bg-[#edf1eb] px-3 py-1.5 text-sm font-medium text-[#17473c] hover:bg-[#dbe9dc]"
             >
-              Upload Input
+              Upload input
             </button>
             <button
               type="button"
-              onClick={() => setShowLateRsvp(true)}
-              className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+              disabled={!eventData || saving} onClick={() => { setEditing(null); setShowLateRsvp(true); }}
+              className="rounded-lg border border-[#c3cec4] bg-[#edf1eb] px-3 py-1.5 text-sm font-medium text-[#17473c] hover:bg-[#dbe9dc]"
             >
               + Late RSVP
             </button>
             <button
               type="button"
-              onClick={handleOptimize}
-              disabled={isSolving || !eventData}
-              className="rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+              onClick={() => startSolve('optimize')}
+              disabled={saving || isSolving || !eventData}
+              className="rounded-lg bg-[#103e33] px-3.5 py-1.5 text-sm font-semibold text-white hover:bg-[#205a48] disabled:opacity-50"
             >
               {isSolving && activeJob?.mode === 'optimize' ? 'Solving...' : 'Optimize'}
             </button>
             <button
               type="button"
-              onClick={handleRepair}
-              disabled={isSolving || !plan}
-              className="rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+              onClick={() => startSolve('repair')}
+              disabled={saving || isSolving || !plan}
+              className="rounded-lg bg-[#17473c] px-3.5 py-1.5 text-sm font-semibold text-white hover:bg-[#205a48] disabled:opacity-50"
             >
-              {isSolving && activeJob?.mode === 'repair' ? 'Repairing...' : 'Repair'}
+              {isSolving && activeJob?.mode === 'repair' ? 'Repairing...' :
+                plan ? `Repair from ${approvedVersion ? 'approved plan' : 'draft'} v${baselineVersion}` : 'Repair'}
             </button>
             <button
               type="button"
               onClick={handleApprove}
-              disabled={!plan || isSolving}
-              className="rounded-lg border border-sky-500/50 bg-sky-500/20 px-3.5 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/30 disabled:opacity-50"
+              disabled={!plan || saving || approvedVersion === plan.plan_version || isSolving || plan.input_version !== eventData?.input_version}
+              className="rounded-lg border border-[#a6c1ae] bg-[#e3eee6] px-3.5 py-1.5 text-sm font-semibold text-[#103e33] hover:bg-[#e3eee6] disabled:opacity-50"
             >
-              Approve Plan
+              Approve plan
             </button>
           </div>
         </div>
@@ -343,45 +289,71 @@ export default function App() {
       <main className="mx-auto max-w-7xl space-y-4 px-4 py-4">
         {banner && (
           <div
-            className={`rounded-lg border px-3.5 py-2 text-xs ${
+            className={`rounded-lg border px-3.5 py-2 text-sm ${
               banner.type === 'error'
-                ? 'border-red-500/40 bg-red-500/10 text-red-200'
+                ? 'border-red-500/40 bg-red-500/10 text-[#913412]'
                 : banner.type === 'success'
-                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
-                : 'border-indigo-500/40 bg-indigo-500/10 text-indigo-200'
+                ? 'border-[#a6c1ae] bg-[#e3eee6] text-[#103e33]'
+                : 'border-[#a6c1ae] bg-[#e3eee6] text-[#103e33]'
             }`}
           >
-            {banner.text}
+            <span role="status">{banner.text}</span>
+            {banner.reload && (
+              <button type="button" className="ml-3 underline" onClick={() => window.location.reload()}>
+                Reload event
+              </button>
+            )}
           </div>
         )}
 
+        {activeJob?.status === 'PAUSED' && (
+          <button type="button" className="mb-3 underline" onClick={() => {
+            setBanner(null);
+            setActiveJob({ ...activeJob, status: 'RUNNING' });
+          }}>Resume job tracking</button>
+        )}
+
         {shortages.length > 0 && (
-          <div className="rounded-xl border border-red-500/40 bg-red-950/40 p-3">
-            <h2 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-red-300">
+          <div className="rounded-xl border border-red-500/40 bg-[#ffe7da] p-3">
+            <h2 className="mb-1.5 text-sm font-semibold uppercase tracking-wide text-[#913412]">
               Infeasible — Shortage Report
             </h2>
-            <ul className="list-disc space-y-1 pl-5 text-xs text-red-100">
+            <ul className="list-disc space-y-1 pl-5 text-sm text-[#913412]">
               {shortages.map((s, idx) => (
-                <li key={`${s.category}-${idx}`}>{s.message}</li>
+                <li key={`${s.category}-${idx}`}>{s.message} {s.short_by > 0 && <strong>Required {s.required} / Available {s.available} / Short by {s.short_by}</strong>}</li>
               ))}
             </ul>
           </div>
         )}
 
+        {!eventData && banner?.reload && <a href="?event=demo-winter#planner" className="underline">Return to the sample wedding</a>}
+        {eventData && <nav className="workspace-tabs" aria-label="Planner views">
+          {['Venue','Guests','Review'].map(name=><button key={name} aria-pressed={view===name}
+            disabled={name==='Review' && !plan} onClick={()=>setView(name)}>{name}</button>)}
+          {eventId!=='demo-winter' && <a href="?event=demo-winter#planner">Sample wedding</a>}
+          <span>{eventData.venue.venue_id} / {approvedVersion ? 'Approved v'+approvedVersion : 'No approval yet'}
+            {plan && approvedVersion!==plan.plan_version && ' / Draft v'+plan.plan_version}
+            {plan && plan.input_version!==eventData.input_version && ' / Stale'}</span>
+        </nav>}
+        {view==='Guests' && eventData && <GuestList event={eventData} plan={plan} save={pushInputUpdate}
+          edit={guest=>{setEditing(guest);setShowLateRsvp(true);}}/>}
+        {view==='Review' && plan && <Review key={plan.plan_version + '/' + approvedVersion} event={eventData} plan={plan}/>}
+        {view==='Venue' && <>
         {eventData?.venue?.heaters && (
-          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-slate-900/70 px-3.5 py-2.5">
-            <span className="mr-1 text-xs font-semibold uppercase tracking-wide text-slate-400">
-              Heaters (click to toggle failure):
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[#dde3db] bg-white px-3.5 py-2.5">
+            <span className="mr-1 text-sm font-semibold uppercase tracking-wide text-[#4c6059]">
+              Heaters
             </span>
+            <button className="primary" disabled={saving} onClick={addTable}>Add table</button>
             {eventData.venue.heaters.map((h) => (
               <button
                 key={h.heater_id}
                 type="button"
                 onClick={() => handleToggleHeater(h.heater_id)}
-                className={`rounded-full border px-3 py-1 font-mono text-xs font-semibold transition ${
+                className={`rounded-full border px-3 py-1 text-sm font-semibold transition ${
                   h.working
-                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
-                    : 'border-red-500/60 bg-red-500/20 text-red-200 line-through hover:bg-red-500/30'
+                    ? 'border-amber-500/50 bg-amber-500/15 text-[#913412] hover:bg-amber-500/25'
+                    : 'border-red-500/60 bg-red-500/20 text-[#913412] line-through hover:bg-red-500/30'
                 }`}
               >
                 {h.heater_id}: {h.working ? 'OK' : 'FAILED'}
@@ -401,7 +373,7 @@ export default function App() {
                 movedGuestIds={movedGuestIds}
               />
             ) : (
-              <div className="flex h-96 items-center justify-center rounded-xl border border-slate-800 bg-slate-900/70 text-sm text-slate-400">
+              <div className="flex h-96 items-center justify-center rounded-xl border border-[#dde3db] bg-white text-sm text-[#4c6059]">
                 Loading venue...
               </div>
             )}
@@ -414,120 +386,29 @@ export default function App() {
               approvedPlanVersion={eventData?.approved_plan_version}
               activeJob={activeJob}
             />
-            <TableInspector
+            <TableInspector key={selectedTableId}
+              onClose={()=>setSelectedTableId(null)}
               table={selectedTable}
               heaters={eventData?.venue?.heaters}
               assignedGuests={selectedGuests}
+              newGuestIds={plan?.metrics?.newly_seated_guest_ids}
               movedGuestSet={movedGuestSet}
               onUpdateTable={handleUpdateTable}
             />
           </div>
         </div>
+        </>}
       </main>
-
-      {showLateRsvp && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <form
-            onSubmit={handleAddLateRsvp}
-            className="w-full max-w-sm space-y-3 rounded-xl border border-slate-700 bg-slate-900 p-5 text-xs"
-          >
-            <h2 className="text-sm font-bold text-slate-100">Add Synthetic Late RSVP</h2>
-            <label className="block">
-              <span className="text-slate-400">Family ID</span>
-              <input
-                value={lateGuest.family_id}
-                onChange={(e) => setLateGuest((g) => ({ ...g, family_id: e.target.value }))}
-                className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-              />
-            </label>
-            <div className="flex flex-wrap gap-3">
-              <label className="flex items-center gap-1.5">
-                <input
-                  type="checkbox"
-                  checked={lateGuest.warmth_required}
-                  onChange={(e) =>
-                    setLateGuest((g) => ({ ...g, warmth_required: e.target.checked }))
-                  }
-                />
-                Warmth required
-              </label>
-              <label className="flex items-center gap-1.5">
-                <input
-                  type="checkbox"
-                  checked={lateGuest.wheelchair_required}
-                  onChange={(e) =>
-                    setLateGuest((g) => ({ ...g, wheelchair_required: e.target.checked }))
-                  }
-                />
-                Wheelchair required
-              </label>
-              <label className="flex items-center gap-1.5">
-                <input
-                  type="checkbox"
-                  checked={lateGuest.avoid_draught}
-                  onChange={(e) =>
-                    setLateGuest((g) => ({ ...g, avoid_draught: e.target.checked }))
-                  }
-                />
-                Avoid draught
-              </label>
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setShowLateRsvp(false)}
-                className="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="rounded-lg bg-amber-500 px-3 py-1.5 font-semibold text-slate-950"
-              >
-                Add & Save
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {showUpload && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <form
-            onSubmit={handleUploadFiles}
-            className="w-full max-w-md space-y-3 rounded-xl border border-slate-700 bg-slate-900 p-5 text-xs"
-          >
-            <h2 className="text-sm font-bold text-slate-100">Upload Event Files</h2>
-            <label className="block">
-              <span className="text-slate-400">guests.csv (required)</span>
-              <input name="guestsCsv" type="file" accept=".csv" className="mt-1 block w-full text-slate-300" />
-            </label>
-            <label className="block">
-              <span className="text-slate-400">venue.json (required)</span>
-              <input name="venueJson" type="file" accept=".json" className="mt-1 block w-full text-slate-300" />
-            </label>
-            <label className="block">
-              <span className="text-slate-400">relationships.json (optional)</span>
-              <input name="relationshipsJson" type="file" accept=".json" className="mt-1 block w-full text-slate-300" />
-            </label>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setShowUpload(false)}
-                className="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="rounded-lg bg-amber-500 px-3 py-1.5 font-semibold text-slate-950"
-              >
-                Upload
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+      {showLateRsvp && <Editor title={editing ? 'Edit '+editing.guest_id : 'Add a guest or family'} close={()=>setShowLateRsvp(false)}>
+        <GuestForm guest={editing} event={eventData} save={async (updates,message)=>{
+          const ok = await pushInputUpdate(updates,message);
+          if (ok) setShowLateRsvp(false);
+          return ok;
+        }}/>
+      </Editor>}
+      {showUpload && <Editor title="Import a wedding" close={()=>setShowUpload(false)}>
+        <ImportForm eventId={eventId} save={importEvent}/>
+      </Editor>}
     </div>
   );
 }

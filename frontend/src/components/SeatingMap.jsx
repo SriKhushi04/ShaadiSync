@@ -3,24 +3,19 @@ import React, { useMemo } from 'react';
 function zoneColors(table, heaterMap) {
   const usable = table.active && table.approved && table.capacity > 0;
   const heater = table.heater_id ? heaterMap.get(table.heater_id) : null;
-  const heaterWorking = Boolean(heater && heater.working);
+  const failed = heater && !heater.working;
+  const stroke = usable ? '#17473c' : '#737874';
+  const fill = !usable ? '#e2e1dc' : failed ? '#ffd4bf' : table.zone === 'warm' ? '#ffe1ce'
+    : table.zone === 'cold' ? '#ffffff' : '#d6e6dc';
+  return { fill, stroke: failed ? '#ad3513' : stroke, text: '#123e34', dashed: !usable || failed };
+}
 
-  if (!usable) {
-    return { fill: '#1e293b', stroke: '#64748b', text: '#94a3b8', dashed: true };
-  }
-  if (table.zone === 'warm' && heaterWorking) {
-    return { fill: '#78350f', stroke: '#f59e0b', text: '#fef3c7', dashed: false };
-  }
-  if (table.zone === 'warm' && !heaterWorking) {
-    return { fill: '#7f1d1d', stroke: '#f87171', text: '#fee2e2', dashed: true };
-  }
-  if (table.zone === 'cold') {
-    return { fill: '#0c4a6e', stroke: '#38bdf8', text: '#e0f2fe', dashed: false };
-  }
-  if (heater && !heater.working) {
-    return { fill: '#451a03', stroke: '#fb923c', text: '#ffedd5', dashed: true };
-  }
-  return { fill: '#1e1b4b', stroke: '#818cf8', text: '#e0e7ff', dashed: false };
+function tableLabel(t, used, heaters) {
+  const state = !t.active || !t.approved ? 'unavailable' : t.zone;
+  const heater = heaters.get(t.heater_id);
+  return [t.table_id, state, used + ' of ' + t.capacity + ' seated',
+    t.draught_exposed && 'draught exposed', heater && !heater.working && 'heater failed',
+    t.route_verified && t.wheelchair_slots && t.wheelchair_slots + ' wheelchair slots'].filter(Boolean).join(', ');
 }
 
 export default function SeatingMap({
@@ -76,42 +71,26 @@ export default function SeatingMap({
   const tables = venue?.tables || [];
 
   return (
-    <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-        <div className="flex flex-wrap items-center gap-3">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full bg-amber-500" />
-            Warm (heater OK)
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full border border-dashed border-red-400 bg-red-900" />
-            Heater failed
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full bg-indigo-400" />
-            Normal
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full bg-sky-400" />
-            Cold / Draughty
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full bg-emerald-400" />
-            Moved in repair
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full bg-slate-600" />
-            Inactive / Unapproved
-          </span>
-        </div>
-        <span className="font-mono text-slate-500">venue: {venue?.venue_id}</span>
+    <div className="rounded-xl border border-[#dde3db] bg-white p-3">
+      <div className="map-heading">
+        <h2>Venue layout</h2>
+        <input type="search" list="venue-tables" aria-label="Search tables" placeholder="Find table ID"
+          onChange={e=>{const t=tables.find(item=>item.table_id.toLowerCase()===e.target.value.trim().toLowerCase());if(t) onSelectTable(t.table_id);}}/>
+        <datalist id="venue-tables">{tables.map(t=><option key={t.table_id} value={t.table_id}/>)}</datalist>
+        <select aria-label="Inspect a table" value={selectedTableId || ''} onChange={e => onSelectTable(e.target.value)}>
+          <option value="">Inspect a table</option>
+          {tables.map(t => <option key={t.table_id} value={t.table_id}>{t.table_id} / {t.zone}</option>)}
+        </select>
       </div>
-
-      <div className="overflow-auto rounded-lg border border-slate-800/80 bg-slate-950/80">
+      <div className="key">
+        <span>Warm</span><span>Normal</span><span>Cold</span><span>Unavailable</span>
+        <span>W: wheelchair slots</span><span>D: draught</span><span>+: moved</span>
+      </div>
+      <div className="overflow-auto rounded-lg border border-[#dde3db]/80 bg-white">
         <svg
           viewBox={viewBox}
-          className="h-[480px] w-full select-none"
-          role="img"
+          className="min-w-[730px] w-full select-none"
+          role="group"
           aria-label={`Seating map for venue ${venue?.venue_id || ''}`}
         >
           {tables.map((t) => {
@@ -119,7 +98,7 @@ export default function SeatingMap({
             const used = occupancyByTable.get(t.table_id) || 0;
             const movedCount = movedCountByTable.get(t.table_id) || 0;
             const isSelected = selectedTableId === t.table_id;
-            const r = 34;
+            const r = 40;
             const hasVerifiedWc = t.route_verified && t.wheelchair_slots > 0 && t.active && t.approved;
 
             return (
@@ -128,14 +107,24 @@ export default function SeatingMap({
                 id={`table-${t.table_id}`}
                 data-table-id={t.table_id}
                 transform={`translate(${t.x}, ${t.y})`}
-                className="cursor-pointer transition-opacity hover:opacity-95"
+                role="button"
+                tabIndex={0}
+                aria-label={tableLabel(t, used, heaterMap)}
+                aria-pressed={isSelected}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectTable(t.table_id);
+                  }
+                }}
+                className="table-target"
                 onClick={() => onSelectTable(t.table_id)}
               >
                 {isSelected && (
                   <circle
                     r={r + 8}
                     fill="none"
-                    stroke="#f8fafc"
+                    stroke="#b63e17"
                     strokeWidth="2.5"
                     strokeOpacity="0.9"
                   />
@@ -144,7 +133,7 @@ export default function SeatingMap({
                   <circle
                     r={r + 4}
                     fill="none"
-                    stroke="#34d399"
+                    stroke="#b63e17"
                     strokeWidth="2"
                   />
                 )}
@@ -159,7 +148,7 @@ export default function SeatingMap({
                   y="-7"
                   textAnchor="middle"
                   fill={c.text}
-                  fontSize="12"
+                  fontSize="16"
                   fontWeight="700"
                   fontFamily="ui-monospace, SFMono-Regular, monospace"
                 >
@@ -169,20 +158,21 @@ export default function SeatingMap({
                   y="9"
                   textAnchor="middle"
                   fill={c.text}
-                  fontSize="11"
+                  fontSize="14"
                   opacity="0.92"
                 >
                   {used}/{t.capacity}
                 </text>
+                {t.draught_exposed && <text x="33" y="37" fontSize="16" fill="#8a2b0b" fontWeight="bold">D</text>}
                 {t.heater_id && (
                   <text
                     y="22"
                     textAnchor="middle"
                     fill={c.text}
-                    fontSize="8.5"
+                    fontSize="11"
                     opacity="0.75"
                   >
-                    {t.heater_id}
+                    {heaterMap.get(t.heater_id)?.working === false ? 'OFF' : t.heater_id}
                   </text>
                 )}
                 {hasVerifiedWc && (
@@ -209,7 +199,7 @@ export default function SeatingMap({
                 )}
                 {movedCount > 0 && (
                   <g transform={`translate(${-r + 6}, ${-r + 8})`}>
-                    <circle r="9" fill="#065f46" stroke="#34d399" strokeWidth="1" />
+                    <circle r="9" fill="#ad3513" stroke="#b63e17" strokeWidth="1" />
                     <text y="3" textAnchor="middle" fill="#d1fae5" fontSize="9" fontWeight="700">
                       +{movedCount}
                     </text>

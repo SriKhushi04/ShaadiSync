@@ -1,0 +1,37 @@
+[
+  {
+    "a": "G0003",
+    "b": "G0004",
+    "type": "caregiver",
+    "mandatory": true,
+    "weight": 1
+  },
+  {
+    "a": "G0001",
+    "b": "G0005",
+    "type": "conflict",
+    "mandatory": true,
+    "weight": 1
+  },
+  {
+    "a": "G0009",
+    "b": "G0013",
+    "type": "friends",
+    "mandatory": false,
+    "weight": 5
+  },
+  {
+    "a": "G0011",
+    "b": "G0018",
+    "type": "conflict",
+    "mandatory": true,
+    "weight": 1
+  },
+  {
+    "a": "G0015",
+    "b": "G0016",
+    "type": "friends",
+    "mandatory": false,
+    "weight": 5
+  }
+]

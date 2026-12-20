@@ -1,7 +1,7 @@
 'use strict';
 
 const express = require('express');
-const { validateEventInput } = require('./validation');
+const { parseGuests, validateEventInput } = require('./validation');
 
 function clampTimeLimit(raw) {
   if (raw === undefined || raw === null) return 20;
@@ -37,6 +37,7 @@ function createApp({ store, solverRunner }) {
       if (!ev) return res.status(404).json({ error: `Event ${eventId} not found` });
       const input = await store.getInput(eventId, ev.input_version);
       if (!input) return res.status(404).json({ error: `Input not found for event ${eventId}` });
+      const { guests, csv } = parseGuests(input.guests_csv);
       return res.json({
         event_id: eventId,
         input_version: ev.input_version,
@@ -44,12 +45,22 @@ function createApp({ store, solverRunner }) {
         approved_plan_version: ev.approved_plan_version || null,
         venue: input.venue,
         relationships: input.relationships,
-        guests_csv: input.guests_csv,
+        guests_csv: csv,
+        guests,
         guest_count: ev.guest_count,
         confirmed_count: ev.confirmed_count,
       });
     } catch (err) {
       return next(err);
+    }
+  });
+
+  app.post('/events/:id/input/preview', (req, res) => {
+    try {
+      const { guests_csv, venue, relationships, guest_count, confirmed_count } = validateEventInput(req.body);
+      return res.json({ guests_csv, venue, relationships, guest_count, confirmed_count });
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
     }
   });
 
@@ -63,11 +74,20 @@ function createApp({ store, solverRunner }) {
       } catch (err) {
         return res.status(400).json({ error: err.message });
       }
-      const ev = await store.putInput(eventId, validated);
+      const expected = req.body.expected_input_version;
+      if (expected !== undefined && (!Number.isSafeInteger(expected) || expected < 0)) {
+        return res.status(400).json({ error: 'expected_input_version must be a non-negative integer' });
+      }
+      const ev = await store.putInput(eventId, validated, expected);
+      if (!ev) return res.status(409).json({ error: 'Another edit was saved. Reload the event and retry your change.' });
       return res.status(200).json({
         event_id: eventId,
         input_version: ev.input_version,
         venue_id: validated.venue.venue_id,
+        guests: validated.guests,
+        guests_csv: validated.guests_csv,
+        venue: validated.venue,
+        relationships: validated.relationships,
         guest_count: validated.guest_count,
         confirmed_count: validated.confirmed_count,
       });
@@ -83,6 +103,9 @@ function createApp({ store, solverRunner }) {
       const ev = await store.getEvent(eventId);
       if (!ev || !ev.input_version) {
         return res.status(404).json({ error: `No input uploaded for event ${eventId}` });
+      }
+      if (req.body?.expected_input_version !== undefined && req.body.expected_input_version !== ev.input_version) {
+        return res.status(409).json({ error: 'Event inputs changed. Reload before optimizing.' });
       }
       const input = await store.getInput(eventId, ev.input_version);
       const job = await store.createJob(eventId, 'optimize', ev.input_version, null);
@@ -118,7 +141,17 @@ function createApp({ store, solverRunner }) {
         return res.status(404).json({ error: `No input uploaded for event ${eventId}` });
       }
       const body = req.body || {};
-      const prevVersion = body.previous_plan_version || ev.latest_plan_version;
+      if (body.expected_input_version !== undefined && body.expected_input_version !== ev.input_version) {
+        return res.status(409).json({ error: 'Event inputs changed. Reload before repairing.' });
+      }
+      if (body.previous_plan_version != null &&
+          (!Number.isSafeInteger(body.previous_plan_version) || body.previous_plan_version < 1)) {
+        return res.status(400).json({ error: 'previous_plan_version must be a positive integer' });
+      }
+      const prevVersion = body.previous_plan_version ?? ev.approved_plan_version ?? ev.latest_plan_version;
+      if (body.expected_baseline_version !== undefined && body.expected_baseline_version !== prevVersion) {
+        return res.status(409).json({ error: 'The repair baseline changed. Reload the event before repairing.' });
+      }
       if (!prevVersion) {
         return res.status(409).json({
           error: `Event ${eventId} has no validated plan to repair yet; run optimize first`,
@@ -175,6 +208,21 @@ function createApp({ store, solverRunner }) {
       if (!plan) {
         return res.status(404).json({ error: `No validated plan available for event ${req.params.id}` });
       }
+      return res.json(plan);
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  app.get('/events/:id/plans/:v', async (req, res, next) => {
+    try {
+      const { id, v } = req.params;
+      const version = v === 'approved' ? (await store.getEvent(id))?.approved_plan_version : Number(v);
+      if (v !== 'approved' && (!Number.isSafeInteger(version) || version <= 0)) {
+        return res.status(400).json({ error: 'Plan version must be a positive integer' });
+      }
+      const plan = version && await store.getPlan(id, version);
+      if (!plan) return res.status(404).json({ error: 'Plan unavailable' });
       return res.json(plan);
     } catch (err) {
       return next(err);

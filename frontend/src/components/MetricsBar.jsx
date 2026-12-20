@@ -7,23 +7,23 @@ export default function MetricsBar({ plan, inputVersion, approvedPlanVersion, ac
   const isApproved = Boolean(plan && approvedPlanVersion === plan.plan_version && !isStale);
 
   const statusTone = {
-    OPTIMAL: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
-    FEASIBLE: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
-    INFEASIBLE: 'bg-red-500/20 text-red-300 border-red-500/40',
-    UNKNOWN: 'bg-slate-700/60 text-slate-300 border-slate-600',
-    MODEL_INVALID: 'bg-red-500/20 text-red-300 border-red-500/40',
+    OPTIMAL: 'bg-[#e3eee6] text-[#103e33] border-[#a6c1ae]',
+    FEASIBLE: 'bg-amber-500/20 text-[#913412] border-amber-500/40',
+    INFEASIBLE: 'bg-red-500/20 text-[#913412] border-red-500/40',
+    UNKNOWN: 'bg-slate-700/60 text-[#4c6059] border-slate-600',
+    MODEL_INVALID: 'bg-red-500/20 text-[#913412] border-red-500/40',
   };
 
   return (
-    <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+    <div className="rounded-xl border border-[#dde3db] bg-white p-4">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold tracking-wide text-slate-200 uppercase">
+        <h2 className="text-sm font-semibold tracking-wide text-[#17473c] uppercase">
           Plan Status
         </h2>
-        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+        <div className="flex flex-wrap items-center gap-1.5 text-sm">
           {plan && (
             <span
-              className={`rounded-full border px-2 py-0.5 font-mono font-semibold ${
+              className={`rounded-full border px-2 py-0.5 font-semibold ${
                 statusTone[plan.solver_status] || statusTone.UNKNOWN
               }`}
             >
@@ -31,17 +31,17 @@ export default function MetricsBar({ plan, inputVersion, approvedPlanVersion, ac
             </span>
           )}
           {plan?.validated && (
-            <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-emerald-300">
+            <span className="rounded-full border border-[#a6c1ae] bg-[#e3eee6] px-2 py-0.5 text-[#103e33]">
               Validated
             </span>
           )}
           {isApproved && (
-            <span className="rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-sky-300">
+            <span className="rounded-full border border-[#a6c1ae] bg-[#e3eee6] px-2 py-0.5 text-[#103e33]">
               Approved
             </span>
           )}
           {isStale && (
-            <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-amber-300">
+            <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[#913412]">
               Stale (input v{inputVersion})
             </span>
           )}
@@ -49,63 +49,63 @@ export default function MetricsBar({ plan, inputVersion, approvedPlanVersion, ac
       </div>
 
       {activeJob && ['QUEUED', 'RUNNING'].includes(activeJob.status) && (
-        <div className="mb-3 rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-3 py-2 text-xs text-indigo-200">
+        <div className="mb-3 rounded-lg border border-[#a6c1ae] bg-[#e3eee6] px-3 py-2 text-sm text-[#103e33]">
           Solver job <span className="font-mono">{activeJob.job_id}</span> ({activeJob.mode}) is{' '}
           <span className="font-semibold">{activeJob.status}</span>...
         </div>
       )}
 
       {!plan ? (
-        <p className="text-sm text-slate-400">
-          No validated plan published yet. Click <span className="text-amber-300">Optimize</span> to
+        <p className="text-sm text-[#4c6059]">
+          No validated plan published yet. Click <span className="text-[#913412]">Optimize</span> to
           seat confirmed guests.
         </p>
       ) : (
-        <div className="grid grid-cols-2 gap-2.5 text-xs">
-          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
-            <div className="text-slate-400">Confirmed Seated</div>
-            <div className="mt-0.5 text-lg font-semibold text-slate-100">
+        <div className="grid grid-cols-2 gap-2.5 text-sm">
+          <div className="rounded-lg border border-[#dde3db] bg-white p-2.5">
+            <div className="text-[#4c6059]">Guests seated</div>
+            <div className="mt-0.5 text-lg font-semibold text-[#103e33]">
               {m.assigned_guests ?? 0}
-              <span className="ml-1 text-xs font-normal text-slate-400">
+              <span className="ml-1 text-sm font-normal text-[#4c6059]">
                 / {m.usable_capacity ?? 0} cap
               </span>
             </div>
           </div>
-          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
-            <div className="text-slate-400">Unmet Avoid-Draught</div>
-            <div className="mt-0.5 text-lg font-semibold text-amber-300">
+          <div className="rounded-lg border border-[#dde3db] bg-white p-2.5">
+            <div className="text-[#4c6059]">Draught preferences missed</div>
+            <div className="mt-0.5 text-lg font-semibold text-[#913412]">
               {m.unmet_avoid_draught ?? 0}
             </div>
           </div>
-          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
-            <div className="text-slate-400">Family Splits</div>
-            <div className="mt-0.5 text-lg font-semibold text-slate-100">
+          <div className="rounded-lg border border-[#dde3db] bg-white p-2.5">
+            <div className="text-[#4c6059]">Family Splits</div>
+            <div className="mt-0.5 text-lg font-semibold text-[#103e33]">
               {m.family_splits ?? 0}
             </div>
           </div>
-          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
-            <div className="text-slate-400">Friend Pairs Seated</div>
-            <div className="mt-0.5 text-lg font-semibold text-slate-100">
+          <div className="rounded-lg border border-[#dde3db] bg-white p-2.5">
+            <div className="text-[#4c6059]">Friend Pairs Seated</div>
+            <div className="mt-0.5 text-lg font-semibold text-[#103e33]">
               {m.friend_pairs_satisfied ?? 0}
-              <span className="ml-1 text-xs font-normal text-slate-400">
+              <span className="ml-1 text-sm font-normal text-[#4c6059]">
                 / {m.friend_pairs_total ?? 0}
               </span>
             </div>
           </div>
-          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
-            <div className="text-slate-400">Repair Moves</div>
-            <div className="mt-0.5 text-lg font-semibold text-emerald-300">
+          <div className="rounded-lg border border-[#dde3db] bg-white p-2.5">
+            <div className="text-[#4c6059]">Guests moved</div>
+            <div className="mt-0.5 text-lg font-semibold text-[#103e33]">
               {m.moved_guests ?? 0}
-              <span className="ml-1 text-xs font-normal text-slate-400">
+              <span className="ml-1 text-sm font-normal text-[#4c6059]">
                 (cost {m.weighted_move_cost ?? 0})
               </span>
             </div>
           </div>
-          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
-            <div className="text-slate-400">Solver Runtime</div>
-            <div className="mt-0.5 text-lg font-semibold text-slate-100">
+          <div className="rounded-lg border border-[#dde3db] bg-white p-2.5">
+            <div className="text-[#4c6059]">Solve time</div>
+            <div className="mt-0.5 text-lg font-semibold text-[#103e33]">
               {solver.elapsed_seconds !== undefined ? `${solver.elapsed_seconds}s` : '—'}
-              <span className="ml-1 text-xs font-normal text-slate-400">
+              <span className="ml-1 text-sm font-normal text-[#4c6059]">
                 seed {solver.seed ?? '—'}
               </span>
             </div>

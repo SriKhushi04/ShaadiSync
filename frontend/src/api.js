@@ -7,6 +7,9 @@ async function request(path, options = {}) {
       ...(options.headers || {}),
     },
     ...options,
+    signal: options.signal
+      ? AbortSignal.any([options.signal, AbortSignal.timeout(10000)])
+      : AbortSignal.timeout(10000),
   });
   const text = await res.text();
   let data = null;
@@ -24,8 +27,18 @@ async function request(path, options = {}) {
   return data;
 }
 
-export function getEventInput(eventId) {
-  return request(`/events/${encodeURIComponent(eventId)}/input`);
+export function getEventInput(eventId, signal) {
+  return request(`/events/${encodeURIComponent(eventId)}/input`, { signal });
+}
+
+export function previewInput(id, data) {
+  return request(`/events/${encodeURIComponent(id)}/input/preview`, {
+    method: 'POST', body: JSON.stringify(data),
+  });
+}
+
+export function getPlan(id, version, signal) {
+  return request(`/events/${encodeURIComponent(id)}/plans/${version}`, { signal });
 }
 
 export function putEventInput(eventId, payload) {
@@ -49,12 +62,12 @@ export function triggerRepair(eventId, options = {}) {
   });
 }
 
-export function getJob(jobId) {
-  return request(`/jobs/${encodeURIComponent(jobId)}`);
+export function getJob(jobId, signal) {
+  return request(`/jobs/${encodeURIComponent(jobId)}`, { signal });
 }
 
-export function getLatestPlan(eventId) {
-  return request(`/events/${encodeURIComponent(eventId)}/plans/latest`);
+export function getLatestPlan(eventId, signal) {
+  return request(`/events/${encodeURIComponent(eventId)}/plans/latest`, { signal });
 }
 
 export function approvePlan(eventId, planVersion) {

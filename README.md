@@ -1,107 +1,132 @@
 # ShaadiSync
 
-A winter-aware wedding seating optimiser for the WeMakeDevs x AWS "Winter Hacks" hackathon.
+ShaadiSync seats guests at a winter wedding, checks every mandatory rule, and repairs the plan when the guest list or venue changes. The sample contains **400 confirmed guests, 42 tables and 420 usable seats**. All sample guests are fictional.
 
-ShaadiSync seats ~400 confirmed guests across ~42 venue tables while strictly enforcing comfort, accessibility, safety, and caregiver rules. Every generated plan is checked by an independent plain-Python validator (`solver/validator.py`, zero OR-Tools imports) before it can be published. When something changes on event day (late RSVP, removed table, heater failure), repair mode keeps comfort intact and minimises weighted moves. If a plan is impossible, prechecks report the exact shortages (for example, `short 2 warm, wheelchair-accessible position(s)`).
+**Handoff / 20 December 2026**
 
-## Architecture
+The React planner, Express API, local storage, Python solver and independent validator run together locally. The next owner is the AWS teammate. Review the [AWS integration checklist](#aws-integration-checklist) before deploying. See [TEAM_HANDOFF.md](TEAM_HANDOFF.md) for contributor ownership, deployment order and acceptance checks.
 
-- **`data/generate_synthetic.py`**: Seeded synthetic data generator producing fictional IDs only (`G0001`, `F001`, `T01`, `H01`). No real names or personal data.
-- **`solver/`** (Python + Google OR-Tools CP-SAT):
-  - `models.py`: Plain-Python dataclasses and CSV/JSON parsers (no OR-Tools dependency).
-  - `precheck.py`: Integrity, locked-table, caregiver-component, capacity, and overlapping-need shortage checks (no OR-Tools dependency).
-  - `validator.py`: Independent plain-Python plan validator that recomputes all hard rules and metrics from raw input + `{guest_id: table_id}` only.
-  - `solver.py`: Lexicographic CP-SAT optimiser (`optimize` and `repair` modes) with a strict total time deadline (default 20s).
-  - `handler.py`: AWS Lambda entry point (DynamoDB + S3) and local CLI runner (`python -m solver.handler`).
-- **`api/`** (Node.js + Express + `serverless-http`):
-  - Single-table DynamoDB (`pk`/`sk`) + S3 adapter (`src/store/aws.js`) for AWS, plus in-memory store (`src/store/memory.js`) and Python subprocess runner (`src/solverRunner.js`) for zero-credential local development.
-  - Rejects publishing unvalidated plans and returns `409 Conflict` when approving a stale or superseded plan version.
-- **`frontend/`** (React + Vite + Tailwind):
-  - Interactive SVG seating map with stable table IDs (`id="table-T01"`, `data-table-id="T01"`).
-  - Heater failure toggles, table inspector (active, approved, route verified, zone, capacity, wheelchair slots, heater), late RSVP modal, file upload modal, shortage report panel, and optimize/repair/approve controls.
-- **`infra/template.yaml`**: AWS SAM template provisioning DynamoDB, S3, `SolverFunction` (Python 3.12), `ApiFunction` (Node.js 20.x), and HTTP API Gateway.
+## Run locally
 
-## Data contract
+From the repository root, use Node.js with npm and Python with pip. The verified Windows environment used Node 24.13.1, Python 3.13.12 and OR-Tools 9.15.6755. Check versions with `node -v` and `python --version`.
 
-- `guests.csv`: `guest_id,family_id,rsvp,warmth_required,avoid_draught,wheelchair_required,caregiver_id,locked_table,arrival_state`
-- `venue.json`: `venue_id, heaters[{heater_id,working}], tables[{table_id,x,y,zone(warm|normal|cold),capacity,wheelchair_slots,route_verified,heater_id,active,approved}]`
-- `relationships.json`: `[{a,b,type(conflict|caregiver|friends),mandatory,weight}]`
-- Plan JSON: `{assignments:{guest_id:table_id}, solver_status, metrics, input_version, plan_version, validated}`
-- `solver_status`: `OPTIMAL | FEASIBLE | INFEASIBLE | UNKNOWN | MODEL_INVALID`
-- API endpoints:
-  - `PUT /events/{id}/input`
-  - `POST /events/{id}/optimize` (`202` + `job_id`)
-  - `POST /events/{id}/repair` (`202` + `job_id`)
-  - `GET /jobs/{id}`
-  - `GET /events/{id}/plans/latest`
-  - `POST /events/{id}/plans/{v}/approve` (`409` if stale)
-
-Additional helper endpoints used by the UI: `GET /health` and `GET /events/{id}/input`.
-
-## Hard rules & objective priority
-
-Hard rules (never traded for score):
-1. Every `confirmed` guest gets exactly one table; `cancelled` and `pending` guests are excluded.
-2. Table `active` and `approved` flags and `capacity` are respected.
-3. `warmth_required` guests are placed only at `zone="warm"` tables whose `heater_id` references a heater with `working=true`.
-4. `wheelchair_required` guests are placed only where `route_verified=true` and within `wheelchair_slots` (`<= capacity`).
-5. Conflict pairs never share a table.
-6. Caregiver pairs (union of `guests.csv` `caregiver_id` and mandatory `relationships.json` `type="caregiver"`) share a table.
-7. Locked assignments (`locked_table`, plus `arrival_state="locked"` during repair) are respected.
-
-Soft preference order (lexicographic):
-- **Optimize**: minimise unmet `avoid_draught` → minimise family splits → maximise weighted friend pairs.
-- **Repair**: minimise unmet `avoid_draught` → minimise weighted moves (`not_arrived`: 1, `checked_in`: 5, `seated`: 10, `locked`: forbidden) → minimise family splits → maximise weighted friend pairs.
-
-## Running locally
-
-### 1. Solver & pytest
-```bash
+```powershell
 python -m venv solver/.venv
-solver/.venv/Scripts/python.exe -m pip install -r solver/requirements.txt
-solver/.venv/Scripts/python.exe -m pytest -v solver/tests
+solver/.venv/Scripts/python.exe -m pip install -r solver/requirements-dev.txt
+npm.cmd ci --prefix api
+npm.cmd ci --prefix frontend
 ```
 
-Regenerate the synthetic fixture (`data/fixtures/winter_wedding_400/`):
-```bash
-python data/generate_synthetic.py --seed 42 --tables 42 --capacity 10 --guests 396
+**Windows preview:** Double-click [Preview ShaadiSync.cmd](Preview%20ShaadiSync.cmd). It builds the frontend, seeds the demo, serves the API and UI on one loopback port and opens the browser. Keep the terminal open. If the browser does not launch, use the printed URL. Ctrl+C stops the server.
+
+**Development:** In separate terminals run `npm run start --prefix api` and `npm run dev --prefix frontend`. Visit [localhost:5173](http://localhost:5173). Vite forwards `/api` to Express on port 3001. On macOS/Linux use `python3` to create the environment, `solver/.venv/bin/python` for Python commands and `npm` in place of `npm.cmd`.
+
+Local mode keeps the event, plans and jobs in memory. Reloading the browser preserves saved data while the API runs. Restarting the API clears it. The launcher rebuilds on each start. Use a single running instance for a demo.
+
+| Setting | Local behavior |
+| --- | --- |
+| `SOLVER_PYTHON` | Optional Python executable override. Defaults to the repo virtual environment, then Python on PATH. |
+| `PORT` | Development API port, default 3001. Update the Vite proxy if changing it. The Windows preview chooses an available loopback port. |
+| `SEED_DEMO` | Defaults to seeding `demo-winter` at local startup. Set to `false` to skip. |
+| `VITE_API_BASE_URL` | Defaults to `/api`. Set at frontend build time for a hosted API. |
+| `EVENTS_TABLE`, `PLANS_BUCKET`, `SOLVER_FUNCTION_NAME` | Leave all three unset locally. Configure together for AWS. |
+
+## Planner walkthrough
+
+1. Choose **Try the sample wedding**. The landing animation illustrates how seating changes. The planner reads real event inputs and runs the solver on demand.
+2. **Venue** shows the SVG map, occupancy, heater state, wheelchair slots and draught exposure. Search or select a table and use **Save table** to edit it. New tables start unapproved. Set their X/Y coordinates and verify capacity, heating and accessibility before approval. Use **Active** to take a table out of service.
+3. **Guests** supports guest, table and family search, family and RSVP filters, individual requirements, caregivers, locks and arrival states. Expand Relationships to add or remove conflicts, mandatory caregivers or weighted friendships. Guest CSV caregiver links are edited on the guest record.
+4. **Optimize** creates a validated draft. Inspect the map and Review, then **Approve plan**. Input changes mark the old plan stale. Another operator's conflicting save returns 409. Reload before retrying.
+5. **+ Late RSVP** adds one guest or a family in a single revision. For the demo add two confirmed guests under a new family ID. Use **Repair**. The button identifies the baseline. **Review** shows the old and new tables, new and removed guests, moves, weighted cost and solver phases. Approve the repair.
+6. To demonstrate a shortage after that repair, deactivate T40, T41 and T42, saving each edit. Repair now reports 402 confirmed guests versus 390 seats, a deficit of 12. The last approved plan remains available and stale. Reactivate the tables to recover.
+7. For a separate event, choose **Upload input** and preview the files. Creating the event opens its own URL with a unique event ID. Save the URL to return during the current API session. Use **Sample wedding** to switch back.
+
+## Data and solver rules
+
+The canonical sample lives in [datasets](datasets/). `python datasets/generate.py --seed 42` regenerates it and overwrites those three sample files. The older `data/fixtures/winter_wedding_400` venue lacks required draught flags. Use the current files for imports and AWS seeding.
+
+| File | Contract |
+| --- | --- |
+| [guests.csv](datasets/guests.csv) | Required headers: `guest_id,family_id,rsvp,warmth_required,avoid_draught,wheelchair_required,caregiver_id,locked_table,arrival_state`. Use unique IDs and empty optional references. RSVP is confirmed, pending or cancelled. |
+| [venue.json](datasets/venue.json) | `venue_id`, `heaters` with heater_id and working, and `tables` with table_id, x, y, zone (warm, normal, cold), capacity, wheelchair_slots, route_verified, draught_exposed, heater_id, active and approved. Slot counts must fit capacity. |
+| [relationships.json](datasets/relationships.json) | Optional array of `{a,b,type,mandatory,weight}`. Use different existing guest IDs, a boolean mandatory flag, and a nonnegative integer weight. Types are conflict, caregiver and friends. |
+
+Only confirmed guests receive a table. Hard constraints enforce capacity, active and approved tables, working heat in warm zones for mandatory warmth, verified wheelchair routes and slots, caregiver groups, conflicts and locks. [Diagnostics](solver/diagnostics.py) check overlapping needs before CP-SAT. The [independent validator](solver/validator.py) checks assignments and recomputes metrics without importing OR-Tools.
+
+**Optimize** minimizes unmet draught preferences, then family splits, then maximizes weighted friend pairs. **Repair** runs a global CP-SAT solve with weighted movement first, followed by the same preferences. Moving a guest costs 1 for `not_arrived`, 5 for `checked_in` and 10 for `seated`. `locked` fixes an existing guest to their prior table during repair. Explicit table locks always apply. Newly seated and removed guests add no movement cost.
+
+Only validated FEASIBLE or OPTIMAL plans can be published. FEASIBLE leaves some objective quality unproven. INFEASIBLE indicates a proven contradiction or shortage. UNKNOWN indicates an inconclusive solve. MODEL_INVALID signals a rejected model or failed validation. A subprocess timeout is a failed job with an error message. The default solver budget is 20 seconds, with 10 seconds of extra process headroom.
+
+## API handoff
+
+The [React client](frontend/src/api.js) calls [Express](api/src/app.js). Locally, [the runner](api/src/solverRunner.js) starts `python -X utf8 -m solver.handler --payload-json -` and sends a JSON snapshot over stdin. The [memory store](api/src/store/memory.js) tracks revisions. The AWS runner instead asynchronously invokes [solver.handler.lambda_handler](solver/handler.py) with job metadata and S3 keys.
+
+| Method and path | Behavior |
+| --- | --- |
+| GET `/health` | API liveness |
+| GET `/events/{id}/input` | Current input, parsed guests, counts, input revision, latest and approved versions |
+| POST `/events/{id}/input/preview` | Validate the input and return normalized data and counts without writing |
+| PUT `/events/{id}/input` | Save `{guests_csv,venue,relationships,expected_input_version}`. Use 0 for creation and the last read revision for edits. Legacy callers can omit the precondition. Invalid data returns 400. A mismatched revision returns 409 locally. |
+| POST `/events/{id}/optimize` | Accept `{"seed":42,"time_limit_seconds":20,"expected_input_version":1}`. Returns 202 with job_id, event_id, input_version, plan_version, mode and status. |
+| POST `/events/{id}/repair` | Same options plus `expected_baseline_version`. Defaults to the approved version or latest validated draft. An explicit `previous_plan_version` overrides that choice. Missing or changed baseline returns 409. |
+| GET `/jobs/{id}` | Poll for QUEUED, RUNNING, COMPLETED, FAILED or SUPERSEDED. Inspect solver_status, validated, error, shortages, validation_errors and metrics. The UI retries transient failures and offers Resume job tracking. |
+| GET `/events/{id}/plans/latest` | Latest validated draft, possibly stale. Compare its input_version with the current input. |
+| GET `/events/{id}/plans/approved` or `/events/{id}/plans/{v}` | Approved plan or exact version. Use the job's plan_version to retrieve that job's result. Repair plans include previous_plan_version locally. |
+| POST `/events/{id}/plans/{v}/approve` | Require current input and current latest plan. Returns 200 on success, 409 on stale or superseded versions. |
+
+## Verification and measured results
+
+Run from the repository root. The smoke test requires a running API. It creates a new synthetic event on every run, including when pointed at a hosted test stack.
+
+```powershell
+solver/.venv/Scripts/python.exe -m pytest -q tests
+npm.cmd --prefix api test
+npm.cmd --prefix frontend run build
+solver/.venv/Scripts/python.exe -m solver.benchmark
+node api/smoke.js http://127.0.0.1:3001
 ```
 
-### 2. API & Jest (in-memory mode, auto-seeds `demo-winter`)
-```bash
-cd api
-npm install
-npm test
-npm start   # http://localhost:3001
+Local checks passed on Windows: **24 pytest cases, 15 Jest cases, the Vite production build and the live HTTP smoke test**. The smoke script covers preview, upload, optimization, approval, stale approval rejection, late-family repair, an independently counted assignment diff, an impossible repair and retention of the prior plan. The Jest route suite mostly uses a mock dispatcher. The live test runs the real solver.
+
+Headless Edge also exercised the built UI through import, approval, adding two guests, repair, review, reapproval and the 12-seat shortage. Narrow-window checks covered search, guest edits, relationship creation, table creation and positioning, and keyboard selection. These browser checks were session runs. The test commands above cover the API, solver and production build.
+
+One local benchmark run on Intel Core i5-10300H, Python 3.13.12, OR-Tools 9.15.6755, seed 42, four workers, 20-second solve budget. Times measure wall time around the solver call. Every result below passed validation with zero hard violations.
+
+| Scenario | Status | Seconds | Existing guests moved | Weighted cost |
+| --- | --- | ---: | ---: | ---: |
+| Initial 400 guests | FEASIBLE | 20.06 | — | — |
+| Unchanged repair | OPTIMAL | 2.33 | 0 | 0 |
+| H01 fails | OPTIMAL | 10.28 | 24 | 36 |
+| T11 deactivated | OPTIMAL | 2.94 | 10 | 54 |
+| Late family of two, repair | OPTIMAL | 2.74 | 0 | 0 |
+| Same family, fresh optimize | FEASIBLE | 20.12 | 377 | 1477 |
+
+Each disruption starts from the original assignment. The final two rows use identical changed inputs. Movement is recomputed against the original plan for both. Fresh optimization has no movement objective. Parallel search and time limits can change the results on repeated runs. AWS performance is unmeasured.
+
+## AWS integration checklist
+
+The [SAM template](infra/template.yaml), [Lambda API wrapper](api/src/lambda.js), [AWS store](api/src/store/aws.js) and solver Lambda handler are starting points. The cloud path still needs the following work.
+
+1. **Package and smoke-test the native solver.** The template points the Python build at the repository root while requirements live under solver/. Package the solver module and its dependencies for the target Lambda runtime and architecture. Verify native OR-Tools imports, a small solve, and the 400-guest case. Check that both configured runtimes are supported before deploying.
+2. **Expose the newer routes.** Add POST `/events/{id}/input/preview` and GET `/events/{id}/plans/{v}` to API Gateway. The latter must also reach the approved alias. Keep the existing literal latest route. Configure EVENTS_TABLE and PLANS_BUCKET on both functions and SOLVER_FUNCTION_NAME on Express.
+3. **Match local revision semantics.** AwsStore.putInput must enforce expected_input_version atomically and return a conflict on mismatch. Upload to an immutable unique key before making a revision visible. Publish the correct input key to readers and jobs. Use conditional writes to prevent older jobs or obsolete revisions replacing the latest pointer. Preserve previous_plan_version on the saved plan, expose supersession and handle duplicate Lambda deliveries. Update the approval pointer and approval metadata transactionally.
+4. **Secure and observe the deployment.** Restrict event and job access to authorized planners, narrow IAM permissions, keep S3 private, set CORS to the actual frontend origin, and log job IDs and status transitions. Handle failed invocations and timed-out jobs so polling always reaches a terminal state.
+5. **Seed the hosted sample once.** The Lambda wrapper does not run local startup seeding. From the repo root, set the deployed API endpoint below and use an authorized session. Add the stack's authorization headers when configured. Run only against a fresh event after implementing the creation precondition.
+
+```powershell
+$apiBase = 'https://YOUR-API-ENDPOINT'
+$sample = @{
+  expected_input_version = 0
+  guests_csv = Get-Content -Raw datasets/guests.csv
+  venue = Get-Content -Raw datasets/venue.json | ConvertFrom-Json
+  relationships = Get-Content -Raw datasets/relationships.json | ConvertFrom-Json
+} | ConvertTo-Json -Depth 12
+Invoke-RestMethod -Method Put -Uri "$apiBase/events/demo-winter/input" -ContentType 'application/json' -Body $sample
 ```
 
-### 3. Frontend (Vite proxies `/api` to `http://localhost:3001`)
-```bash
-cd frontend
-npm install
-npm run dev # http://localhost:5173
-```
+6. **Build and verify the hosted planner.** Set VITE_API_BASE_URL to the API endpoint, build frontend/ and serve frontend/dist on Amplify. Run `node api/smoke.js <API-endpoint>` against an isolated test stack with appropriate authentication configured. Repeat the walkthrough in the deployed browser, including concurrent edits, interrupted polling, stale approvals and an inaccessible warm table. Record hosted timings and URLs separately.
+7. **Submission owner:** confirm repository visibility and licensing, add final credits and live links, and record the deployed flow for the under-three-minute demo. Keep the [AI disclosure](AI_DISCLOSURE.md) current.
 
-## Measured benchmark runs (synthetic fixture `winter-pavilion-v1`)
+## Credits
 
-Dataset: `data/fixtures/winter_wedding_400/` (`seed=42`, `42` tables, `432` usable capacity, `396` confirmed guests, `420` total CSV rows, `51` relationships).
-Solver settings: `seed=42`, `num_workers=4`, `time_limit_seconds=20.0`, OR-Tools `9.15.6755`, Python `3.13.1` (Windows).
-
-| Scenario | Status | Validated | Elapsed | Unmet draught | Moved (cost) | Family splits | Friends seated (weight) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Optimize (baseline) | `FEASIBLE` | `true` | `20.1105s` | `0` (`OPTIMAL`) | `0` (`0`) | `60` | `21/33` (`73/99`) |
-| Repair: Heater `H01` fails (locked warm guests on `T01`) | `INFEASIBLE` (precheck) | `false` | `0.0006s` | — | — | — | — |
-| Repair: Heater `H02` fails (warm heater, no locked warm guests) | `FEASIBLE` | `true` | `13.3798s` | `0` (`OPTIMAL`) | `74` (`239`, `OPTIMAL`) | `92` | `18/33` (`68/99`) |
-| Repair: Late RSVP (+2 confirmed: 1 warm+no-draught, 1 normal) | `OPTIMAL` | `true` | `3.0186s` | `0` (`OPTIMAL`) | `0` (`0`, `OPTIMAL`) | `61` | `21/33` (`73/99`) |
-
-## AWS deployment notes
-
-Deploy the backend stack with AWS SAM from `infra/`:
-```bash
-sam build -t infra/template.yaml
-sam deploy --guided
-```
-
-Note on `SolverFunction`: OR-Tools binaries are compiled native libraries. Build on Amazon Linux / Docker (`sam build --use-container`) or package `solver/` as a Python 3.12 Lambda container image if the zipped deployment exceeds Lambda package size limits.
-
-Host `frontend/` on AWS Amplify with `VITE_API_BASE_URL` set to the `ApiEndpoint` stack output.
+The implementation uses React, Vite, Tailwind CSS, Express, serverless-http, the AWS SDK, Google OR-Tools, Pydantic, pytest and Jest. See the [frontend manifest](frontend/package.json), [API manifest](api/package.json) and [Python requirements](solver/requirements-dev.txt). The marigold and seating illustrations are drawn procedurally. Sample data comes from the repository's [synthetic generator](datasets/generate.py).

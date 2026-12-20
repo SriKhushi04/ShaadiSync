@@ -20,3 +20,6 @@ coverage/
 .DS_Store
 Thumbs.db
 .vscode/
+
+# Private implementation plan
+/LOCAL_IMPLEMENTATION_PLAN.md

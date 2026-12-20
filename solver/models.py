@@ -355,15 +355,25 @@ def extract_friend_pairs(event: EventInput) -> list[tuple[str, str, int]]:
 
 def parse_guests_csv(csv_text: str) -> list[Guest]:
     """Strictly parse guests.csv text into validated Guest models."""
-    stripped = csv_text.strip()
+    try:
+        return _read_guests_csv(csv_text)
+    except csv.Error as exc:
+        raise ValueError(f"Invalid guests.csv: {exc}") from exc
+
+
+def _read_guests_csv(csv_text: str) -> list[Guest]:
+    stripped = csv_text.removeprefix("\ufeff").strip()
     if not stripped:
         raise ValueError("guests.csv is empty")
 
-    reader = csv.DictReader(io.StringIO(stripped))
+    reader = csv.DictReader(io.StringIO(stripped, newline=""), strict=True)
     if not reader.fieldnames:
         raise ValueError("guests.csv is missing a header row")
 
-    header_set = {name.strip() for name in reader.fieldnames if name is not None}
+    reader.fieldnames = [name.strip() for name in reader.fieldnames]
+    header_set = set(reader.fieldnames)
+    if len(header_set) != len(reader.fieldnames):
+        raise ValueError("guests.csv contains duplicate columns")
     missing = REQUIRED_GUEST_COLUMNS - header_set
     if missing:
         raise ValueError(f"guests.csv missing required columns: {sorted(missing)}")
@@ -376,6 +386,8 @@ def parse_guests_csv(csv_text: str) -> list[Guest]:
         # Reject ragged rows where values overflow or underflow headers
         if None in row:
             raise ValueError(f"guests.csv row {row_num} has extra columns")
+        if None in row.values():
+            raise ValueError(f"guests.csv row {row_num} has missing columns")
         raw_gid = row.get("guest_id")
         if raw_gid is None or not raw_gid.strip():
             raise ValueError(f"guests.csv row {row_num} is missing guest_id")

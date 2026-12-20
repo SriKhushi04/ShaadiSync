@@ -15,36 +15,74 @@ const REQUIRED_GUEST_COLS = [
 const VALID_ZONES = new Set(['warm', 'normal', 'cold']);
 const VALID_REL_TYPES = new Set(['conflict', 'caregiver', 'friends']);
 
-function parseCsvRows(csvText) {
-  const lines = String(csvText || '')
-    .replace(/\r\n/g, '\n')
-    .replace(/\r/g, '\n')
-    .split('\n')
-    .map((l) => l.trim())
-    .filter(Boolean);
-
-  if (lines.length === 0) {
-    throw new Error('guests_csv is empty or missing header row');
-  }
-  const headers = lines[0].split(',').map((h) => h.trim());
-  const missing = REQUIRED_GUEST_COLS.filter((c) => !headers.includes(c));
-  if (missing.length > 0) {
-    throw new Error(`guests_csv missing required columns: ${missing.join(', ')}`);
-  }
-
-  const rsvpIdx = headers.indexOf('rsvp');
-  const idIdx = headers.indexOf('guest_id');
-  let guestCount = 0;
-  let confirmedCount = 0;
-  for (let i = 1; i < lines.length; i += 1) {
-    const cols = lines[i].split(',').map((v) => v.trim());
-    if (!cols[idIdx]) continue;
-    guestCount += 1;
-    if ((cols[rsvpIdx] || '').toLowerCase() === 'confirmed') {
-      confirmedCount += 1;
+function parseGuests(csvText) {
+  const text = csvText.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
+  // Match one complete CSV field at the cursor, including escaped quotes and embedded newlines.
+  const field = /(?:"((?:[^"]|"")*)"|([^",\n]*))(,|\n|$)/y;
+  const guests = [];
+  let dataStart;
+  const ids = new Set();
+  let headers;
+  let row = [];
+  let offset = 0;
+  while (offset <= text.length) {
+    const number = guests.length + 2;
+    field.lastIndex = offset;
+    const match = field.exec(text);
+    if (!match) throw new Error('Invalid CSV quoting near record ' + (headers ? number : 1));
+    offset = field.lastIndex;
+    row.push((match[1]?.replace(/""/g, '"') ?? match[2]).trim());
+    if (row.length > REQUIRED_GUEST_COLS.length) throw new Error('Too many CSV columns');
+    if (match[3] === ',') continue;
+    if (row.length === 1 && match[0] === '\n') {
+      row = [];
+      continue;
     }
+    if (!headers) {
+      headers = row;
+      dataStart = offset;
+      if (!REQUIRED_GUEST_COLS.every((name) => headers.includes(name))) {
+        throw new Error('Expected CSV columns: ' + REQUIRED_GUEST_COLS.join(', '));
+      }
+    } else {
+      if (row.length !== headers.length) throw new Error('Missing CSV columns at record ' + number);
+      const guest = Object.fromEntries(headers.map((name, i) => [name, row[i]]));
+      const id = uniqueId(guest, 'guest_id', ids);
+      if (!guest.family_id) throw new Error(id + ': missing family_id');
+      guest.rsvp = guest.rsvp.toLowerCase();
+      guest.arrival_state = guest.arrival_state.toLowerCase();
+      if (!['confirmed', 'cancelled', 'pending'].includes(guest.rsvp)) throw new Error(id + ': invalid rsvp');
+      if (!['not_arrived', 'checked_in', 'seated', 'locked'].includes(guest.arrival_state)) {
+        throw new Error(id + ': invalid arrival_state');
+      }
+      for (const key of ['warmth_required', 'avoid_draught', 'wheelchair_required']) {
+        const value = guest[key].toLowerCase();
+        if (['yes', 'true', '1'].includes(value)) guest[key] = true;
+        else if (['no', 'false', '0'].includes(value)) guest[key] = false;
+        else throw new Error(id + ': invalid ' + key);
+      }
+      guests.push(guest);
+    }
+    if (!match[3]) break;
+    row = [];
   }
-  return { guestCount, confirmedCount };
+  if (!headers) throw new Error('Missing guest CSV header');
+  return { guests, csv: headers.join(',') + '\n' + text.slice(dataStart) };
+}
+
+function rejectUnknownFields(item, allowed, label) {
+  for (const field of Object.keys(item)) {
+    if (!allowed.includes(field)) throw new Error(`${label}: unexpected field ${field}`);
+  }
+}
+
+function uniqueId(item, field, seen) {
+  const value = item?.[field];
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`${field} is required`);
+  const id = value.trim();
+  if (seen.has(id)) throw new Error(`Duplicate ${field}: ${id}`);
+  seen.add(id);
+  return id;
 }
 
 function validateVenue(venue) {
@@ -60,36 +98,66 @@ function validateVenue(venue) {
   if (!Array.isArray(venue.tables)) {
     throw new Error('venue.tables must be an array');
   }
+  rejectUnknownFields(venue, ['venue_id', 'tables', 'heaters'], 'Venue');
+  const heaters = new Set();
+  const tables = new Set();
   for (const h of venue.heaters) {
-    if (!h.heater_id) throw new Error('Each heater requires heater_id');
+    uniqueId(h, 'heater_id', heaters);
+    rejectUnknownFields(h, ['heater_id', 'working'], 'Heater');
     if (typeof h.working !== 'boolean') throw new Error(`Heater ${h.heater_id} requires boolean working`);
   }
   for (const t of venue.tables) {
-    if (!t.table_id) throw new Error('Each table requires table_id');
-    if (!VALID_ZONES.has(String(t.zone || '').toLowerCase())) {
+    const id = uniqueId(t, 'table_id', tables);
+    rejectUnknownFields(t, [
+      'table_id', 'x', 'y', 'zone', 'capacity', 'wheelchair_slots', 'route_verified',
+      'draught_exposed', 'heater_id', 'active', 'approved',
+    ], `Table ${id}`);
+    if (!VALID_ZONES.has(t.zone)) {
       throw new Error(`Table ${t.table_id} has invalid zone: ${t.zone}`);
     }
-    if (typeof t.capacity !== 'number' || t.capacity < 0) {
-      throw new Error(`Table ${t.table_id} requires non-negative numeric capacity`);
+    if (!Number.isFinite(t.x) || !Number.isFinite(t.y)) {
+      throw new Error(`Table ${id} requires numeric x and y coordinates`);
     }
-    if (typeof t.wheelchair_slots !== 'number' || t.wheelchair_slots < 0) {
-      throw new Error(`Table ${t.table_id} requires non-negative numeric wheelchair_slots`);
+    for (const field of ['capacity', 'wheelchair_slots']) {
+      if (!Number.isSafeInteger(t[field]) || t[field] < 0) {
+        throw new Error(`Table ${id} requires a non-negative integer for ${field}`);
+      }
+    }
+    if (t.wheelchair_slots > t.capacity) {
+      throw new Error(`Table ${id}: wheelchair_slots cannot exceed capacity`);
+    }
+    for (const field of ['active', 'approved', 'route_verified', 'draught_exposed']) {
+      if (typeof t[field] !== 'boolean') throw new Error(`Table ${id} requires boolean ${field}`);
+    }
+    if (t.heater_id != null) {
+      if (typeof t.heater_id !== 'string') throw new Error(`Table ${id} has invalid heater_id`);
+      const heater = t.heater_id.trim();
+      if (heater && !heaters.has(heater)) throw new Error(`Table ${id}: unknown heater_id ${heater}`);
     }
   }
+  return {
+    venue_id: venue.venue_id.trim(),
+    heaters: venue.heaters.map((h) => ({ ...h, heater_id: h.heater_id.trim() })),
+    tables: venue.tables.map((t) => ({
+      ...t, table_id: t.table_id.trim(), heater_id: t.heater_id?.trim() || null,
+    })),
+  };
 }
 
-function validateRelationships(relationships) {
-  if (!Array.isArray(relationships)) {
-    throw new Error('relationships must be an array');
-  }
-  for (const rel of relationships) {
-    if (!rel.a || !rel.b) {
-      throw new Error('Each relationship requires a and b');
-    }
-    if (!VALID_REL_TYPES.has(String(rel.type || '').toLowerCase())) {
-      throw new Error(`Invalid relationship type: ${rel.type}`);
-    }
-  }
+function validateRelationships(relationships, ids) {
+  if (!Array.isArray(relationships)) throw new Error('relationships must be an array');
+  return relationships.map((rel, index) => {
+    const label = 'Relationship ' + (index + 1);
+    if (typeof rel?.a !== 'string' || typeof rel.b !== 'string') throw new Error(label + ': missing endpoints');
+    rejectUnknownFields(rel, ['a', 'b', 'type', 'mandatory', 'weight'], label);
+    const a = rel.a.trim();
+    const b = rel.b.trim();
+    if (a === b || !ids.has(a) || !ids.has(b)) throw new Error(label + ': invalid guest pair ' + a + ', ' + b);
+    if (!VALID_REL_TYPES.has(rel.type)) throw new Error(label + ': invalid type');
+    if (typeof rel.mandatory !== 'boolean') throw new Error(label + ': invalid mandatory flag');
+    if (!Number.isSafeInteger(rel.weight) || rel.weight < 0) throw new Error(label + ': invalid weight');
+    return { ...rel, a, b };
+  });
 }
 
 function validateEventInput(body) {
@@ -99,21 +167,29 @@ function validateEventInput(body) {
   if (typeof body.guests_csv !== 'string') {
     throw new Error('guests_csv string is required');
   }
-  const counts = parseCsvRows(body.guests_csv);
-  validateVenue(body.venue);
-  const relationships = body.relationships === undefined ? [] : body.relationships;
-  validateRelationships(relationships);
-
+  const { guests, csv } = parseGuests(body.guests_csv);
+  const venue = validateVenue(body.venue);
+  const ids = new Set(guests.map((g) => g.guest_id));
+  const tables = new Set(venue.tables.map((t) => t.table_id));
+  for (const g of guests) {
+    if (g.caregiver_id && (g.caregiver_id === g.guest_id || !ids.has(g.caregiver_id))) {
+      throw new Error(g.guest_id + ': invalid caregiver_id');
+    }
+    if (g.locked_table && !tables.has(g.locked_table)) throw new Error(g.guest_id + ': unknown locked_table');
+  }
+  const relationships = validateRelationships(body.relationships === undefined ? [] : body.relationships, ids);
   return {
-    guests_csv: body.guests_csv,
-    venue: body.venue,
+    guests_csv: csv,
+    guests,
+    venue,
     relationships,
-    guest_count: counts.guestCount,
-    confirmed_count: counts.confirmedCount,
+    guest_count: guests.length,
+    confirmed_count: guests.filter((g) => g.rsvp === 'confirmed').length,
   };
 }
 
 module.exports = {
   REQUIRED_GUEST_COLS,
+  parseGuests,
   validateEventInput,
 };

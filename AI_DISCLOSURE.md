@@ -9,14 +9,9 @@ This repository was scaffolded and implemented with AI assistance (Google Antigr
 - Node.js + Express API (`api/`): `serverless-http` Lambda entry point, single-table DynamoDB/S3 store adapter, local in-memory store, async solver dispatcher, contract validation, and Jest test suite.
 - React + Vite + Tailwind frontend (`frontend/`): interactive SVG seating map with stable table IDs, table inspector, shortage alerts, metrics summary, and optimize/repair/approve workflow.
 - AWS SAM infrastructure template (`infra/template.yaml`).
-- Solver core update (this pass):
-  - `datasets/generate.py` and generated `datasets/` (`guests.csv`, `venue.json`, `relationships.json`) using a discarded hidden reference seating and the approved `draught_exposed: bool` table field.
-  - Strict Pydantic v2 models in `solver/models.py` (with `pydantic` added to `solver/requirements.txt`).
-  - Plain-Python necessary-shortage diagnostics in `solver/diagnostics.py`.
-  - Independent plain-Python validator in `solver/validator.py` (zero OR-Tools imports).
-  - Sparse lexicographic CP-SAT solver in `solver/solver.py` (optimize only; no repair in this pass).
-  - Reproducible benchmark script in `solver/benchmark.py` and pytest suite in `tests/test_solver.py`.
-  - Legacy `solver/precheck.py` and `solver/handler.py` from the earlier commit were left untouched (note: they reference the previous dataclass `solver/models.py` API).
+- OpenAI Codex assisted with local integration, validation, the animated marigold landing page, planner UI, version handling, tests, benchmarking and handoff documentation. Impeccable and Ponytail informed design and code simplification.
+- The current solver supports global weighted repair, pre-solve diagnostics and independent validation. The current synthetic dataset lives in datasets/.
+- The README records local measurements and outstanding cloud verification.
 
 ## Guardrails verified
 - Synthetic data only; no real names or personal data.

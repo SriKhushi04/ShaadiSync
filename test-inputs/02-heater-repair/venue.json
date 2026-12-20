@@ -1,0 +1,123 @@
+{
+  "venue_id": "heater-repair",
+  "heaters": [
+    {
+      "heater_id": "H01",
+      "working": true
+    },
+    {
+      "heater_id": "H02",
+      "working": true
+    },
+    {
+      "heater_id": "H03",
+      "working": true
+    }
+  ],
+  "tables": [
+    {
+      "table_id": "T01",
+      "x": 100,
+      "y": 90,
+      "zone": "warm",
+      "capacity": 8,
+      "wheelchair_slots": 2,
+      "route_verified": true,
+      "draught_exposed": false,
+      "heater_id": "H01",
+      "active": true,
+      "approved": true
+    },
+    {
+      "table_id": "T02",
+      "x": 250,
+      "y": 90,
+      "zone": "warm",
+      "capacity": 8,
+      "wheelchair_slots": 2,
+      "route_verified": true,
+      "draught_exposed": false,
+      "heater_id": "H02",
+      "active": true,
+      "approved": true
+    },
+    {
+      "table_id": "T03",
+      "x": 400,
+      "y": 90,
+      "zone": "warm",
+      "capacity": 8,
+      "wheelchair_slots": 2,
+      "route_verified": true,
+      "draught_exposed": false,
+      "heater_id": "H03",
+      "active": true,
+      "approved": true
+    },
+    {
+      "table_id": "T04",
+      "x": 550,
+      "y": 90,
+      "zone": "normal",
+      "capacity": 8,
+      "wheelchair_slots": 2,
+      "route_verified": true,
+      "draught_exposed": false,
+      "heater_id": null,
+      "active": true,
+      "approved": true
+    },
+    {
+      "table_id": "T05",
+      "x": 100,
+      "y": 235,
+      "zone": "normal",
+      "capacity": 8,
+      "wheelchair_slots": 2,
+      "route_verified": true,
+      "draught_exposed": false,
+      "heater_id": null,
+      "active": true,
+      "approved": true
+    },
+    {
+      "table_id": "T06",
+      "x": 250,
+      "y": 235,
+      "zone": "normal",
+      "capacity": 8,
+      "wheelchair_slots": 2,
+      "route_verified": true,
+      "draught_exposed": false,
+      "heater_id": null,
+      "active": true,
+      "approved": true
+    },
+    {
+      "table_id": "T07",
+      "x": 400,
+      "y": 235,
+      "zone": "normal",
+      "capacity": 8,
+      "wheelchair_slots": 2,
+      "route_verified": true,
+      "draught_exposed": false,
+      "heater_id": null,
+      "active": true,
+      "approved": true
+    },
+    {
+      "table_id": "T08",
+      "x": 550,
+      "y": 235,
+      "zone": "cold",
+      "capacity": 8,
+      "wheelchair_slots": 2,
+      "route_verified": true,
+      "draught_exposed": true,
+      "heater_id": null,
+      "active": true,
+      "approved": true
+    }
+  ]
+}

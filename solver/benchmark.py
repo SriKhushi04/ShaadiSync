@@ -7,6 +7,7 @@ Runs real CP-SAT solves (never hardcoded numbers) for:
   3. Heater failure repair (warm heater without locked warm guests)
   4. Table removal repair (deactivate a table with no locked guests)
   5. Late RSVP repair (+2 newly confirmed guests: 1 warm+no-draught, 1 normal)
+  6. Fresh optimization of the identical late RSVP input, scored against the baseline
 """
 
 from __future__ import annotations
@@ -32,7 +33,9 @@ def _print_result(
     previous_assignments: dict[str, str] | None,
 ) -> None:
     val = validate_plan(event, result.assignments, mode=mode, previous_assignments=previous_assignments)
-    m = result.metrics
+    if result.validated and not val["valid"]:
+        raise RuntimeError(f"{label}: independent validation failed: {val['violations']}")
+    m = {**result.metrics, **val["metrics"]}
     smeta = m.get("solver", {})
     print(f"\n--- {label} ---")
     print(f"  Solver status:        {result.solver_status}")
@@ -89,7 +92,7 @@ def main() -> None:
     _print_result("1. Optimize (400 guests baseline)", event, opt, round(time.monotonic() - t0, 4), "optimize", None)
     if not opt.validated:
         print("Baseline optimize failed validation; skipping repair scenarios.")
-        return
+        raise SystemExit(1)
 
     base_assignments = opt.assignments
 
@@ -219,6 +222,16 @@ def main() -> None:
         "repair",
         base_assignments,
     )
+
+
+    # Score both methods against the same original guest assignments.
+    t0 = time.monotonic()
+    fresh = solve_event(ev_rsvp, time_limit_seconds=args.time_limit, seed=args.seed,
+                        num_workers=args.workers, mode="optimize")
+    _print_result("6. Full optimize (same late RSVP +2)", ev_rsvp, fresh,
+                  round(time.monotonic() - t0, 4), "optimize", base_assignments)
+    if not all(r.validated for r in (rep_same, rep_heater, rep_table, rep_rsvp, fresh)):
+        raise SystemExit("One or more scenarios failed validation")
 
 
 if __name__ == "__main__":

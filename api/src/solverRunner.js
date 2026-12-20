@@ -2,8 +2,9 @@
 
 const path = require('path');
 const fs = require('fs');
-const { spawn } = require('child_process');
-const { LambdaClient, InvokeCommand } = require('@aws-sdk/client-lambda');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const runFile = promisify(execFile);
 
 function defaultPythonPath() {
   if (process.env.SOLVER_PYTHON) return process.env.SOLVER_PYTHON;
@@ -16,6 +17,7 @@ function defaultPythonPath() {
 }
 
 function createLambdaRunner({ functionName, region }) {
+  const { LambdaClient, InvokeCommand } = require('@aws-sdk/client-lambda');
   const lambda = new LambdaClient({ region: region || process.env.AWS_REGION || 'ap-south-1' });
   return async function dispatchLambda({ job, input, previousPlan, options }) {
     const payload = {
@@ -59,62 +61,52 @@ function createLocalSubprocessRunner({ store, pythonBin } = {}) {
           seed: options.seed ?? 42,
         };
 
-        const child = spawn(py, ['-m', 'solver.handler', '--payload-json', '-'], {
+        const task = runFile(py, ['-X', 'utf8', '-m', 'solver.handler', '--payload-json', '-'], {
           cwd: repoRoot,
-          stdio: ['pipe', 'pipe', 'pipe'],
+          timeout: (payload.time_limit_seconds + 10) * 1000,
+          maxBuffer: 10 * 1024 * 1024,
+          windowsHide: true,
         });
+        // An early process exit can close stdin before the payload finishes writing.
+        let writeError;
+        task.child.stdin.on('error', (err) => { writeError = err; });
+        task.child.stdin.end(JSON.stringify(payload));
 
-        let stdout = '';
-        let stderr = '';
-        child.stdout.on('data', (chunk) => {
-          stdout += chunk.toString('utf-8');
+        const { stdout } = await task;
+        if (writeError) throw writeError;
+        const plan = JSON.parse(stdout);
+        if (plan.input_version !== job.input_version || plan.plan_version !== job.plan_version) {
+          throw new Error('Solver returned a result for a different input or plan version');
+        }
+        const valid = plan.validated === true && ['OPTIMAL', 'FEASIBLE'].includes(plan.solver_status);
+        if (valid) {
+          await store.saveValidatedPlan(job.event_id, { ...plan, previous_plan_version: job.previous_plan_version });
+        }
+        await store.updateJob(job.job_id, {
+          status: valid ? 'COMPLETED' : 'FAILED',
+          solver_status: plan.solver_status,
+          validated: valid,
+          shortages: plan.shortages || [],
+          validation_errors: plan.validation_errors || [],
+          metrics: plan.metrics || null,
+          error: plan.error || null,
         });
-        child.stderr.on('data', (chunk) => {
-          stderr += chunk.toString('utf-8');
-        });
-
-        child.on('error', async (err) => {
-          await store.updateJob(job.job_id, {
-            status: 'FAILED',
-            error: `Failed to start solver subprocess: ${err.message}`,
-          });
-        });
-
-        child.on('close', async (code) => {
-          if (code !== 0) {
-            await store.updateJob(job.job_id, {
-              status: 'FAILED',
-              error: `Solver exited with code ${code}: ${stderr.slice(0, 500)}`,
-            });
-            return;
-          }
-          try {
-            const plan = JSON.parse(stdout);
-            if (plan.validated === true && ['OPTIMAL', 'FEASIBLE'].includes(plan.solver_status)) {
-              await store.saveValidatedPlan(job.event_id, plan);
-            }
-            await store.updateJob(job.job_id, {
-              status: plan.validated ? 'COMPLETED' : 'FAILED',
-              solver_status: plan.solver_status,
-              validated: Boolean(plan.validated),
-              shortages: plan.shortages || [],
-              validation_errors: plan.validation_errors || [],
-              metrics: plan.metrics || null,
-            });
-          } catch (parseErr) {
-            await store.updateJob(job.job_id, {
-              status: 'FAILED',
-              error: `Invalid JSON from solver: ${parseErr.message}`,
-            });
-          }
-        });
-
-        child.stdin.write(JSON.stringify(payload));
-        child.stdin.end();
       } catch (err) {
+        let message = err.stderr?.trim().split(/\r?\n/).pop() || err.message;
+        if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') message = 'Solver output exceeded the size limit.';
+        else if (err.killed) message = 'Solver timed out. Retry the job.';
+        else if (err.code === 'ENOENT') message = 'Python interpreter missing. Check SOLVER_PYTHON.';
+        else if (err.stdout) {
+          try {
+            message = JSON.parse(err.stdout).error || message;
+          } catch {
+            // Keep the process error when stdout is incomplete.
+          }
+        }
         await store.updateJob(job.job_id, {
           status: 'FAILED',
-          error: err.message,
+          validated: false,
+          error: message.slice(0, 500),
         });
       }
     });
