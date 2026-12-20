@@ -39,6 +39,39 @@ class MemoryStore {
     return updated;
   }
 
+  async resetEvent(eventId, inputBundle) {
+    const existing = this.events.get(eventId) || {
+      event_id: eventId,
+      input_version: 0,
+      latest_plan_version: 0,
+      next_plan_version: 0,
+      approved_plan_version: null,
+      approved_at: null,
+    };
+    const inputVersion = existing.input_version + 1;
+    const now = new Date().toISOString();
+    const updated = {
+      ...existing,
+      input_version: inputVersion,
+      latest_plan_version: 0,
+      approved_plan_version: null,
+      approved_at: null,
+      venue_id: inputBundle.venue.venue_id,
+      guest_count: inputBundle.guest_count,
+      confirmed_count: inputBundle.confirmed_count,
+      updated_at: now,
+    };
+    this.events.set(eventId, updated);
+    this.inputs.set(`${eventId}:${inputVersion}`, {
+      guests_csv: inputBundle.guests_csv,
+      venue: inputBundle.venue,
+      relationships: inputBundle.relationships,
+      input_version: inputVersion,
+      stored_at: now,
+    });
+    return updated;
+  }
+
   async getEvent(eventId) {
     return this.events.get(eventId) || null;
   }

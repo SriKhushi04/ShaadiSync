@@ -48,6 +48,13 @@ export function putEventInput(eventId, payload) {
   });
 }
 
+export function resetEvent(eventId) {
+  return request(`/events/${encodeURIComponent(eventId)}/reset`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
 export function triggerOptimize(eventId, options = {}) {
   return request(`/events/${encodeURIComponent(eventId)}/optimize`, {
     method: 'POST',

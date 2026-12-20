@@ -167,6 +167,8 @@ def lambda_handler(event: dict, context=None) -> dict:
             "num_workers": event.get("num_workers", DEFAULT_NUM_WORKERS),
         }
         plan = _run_payload(payload)
+        if event.get("previous_plan_version") is not None:
+            plan["previous_plan_version"] = int(event["previous_plan_version"])
 
         # Publish ONLY independently validated feasible/optimal plans
         plan_key = None
@@ -191,20 +193,29 @@ def lambda_handler(event: dict, context=None) -> dict:
                     "created_at": _now_iso(),
                 }
             )
-            dynamo.update_item(
-                Key={"pk": f"EVENT#{event_id}", "sk": "META"},
-                UpdateExpression="SET latest_plan_version = :pv, updated_at = :now",
-                ExpressionAttributeValues={":pv": plan_version, ":now": _now_iso()},
-            )
+            try:
+                dynamo.update_item(
+                    Key={"pk": f"EVENT#{event_id}", "sk": "META"},
+                    UpdateExpression="SET latest_plan_version = :pv, updated_at = :now",
+                    ConditionExpression="input_version = :iv",
+                    ExpressionAttributeValues={
+                        ":pv": plan_version,
+                        ":iv": input_version,
+                        ":now": _now_iso(),
+                    },
+                )
+            except Exception as cond_exc:
+                if getattr(cond_exc, "response", {}).get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
 
         dynamo.update_item(
             Key={"pk": f"JOB#{job_id}", "sk": "META"},
             UpdateExpression=(
                 "SET #s = :done, solver_status = :ss, validated = :val, "
                 "plan_version = :pv, shortages = :sh, validation_errors = :ve, "
-                "metrics = :m, plan_s3_key = :pk, updated_at = :now"
+                "#m = :m, plan_s3_key = :pk, updated_at = :now"
             ),
-            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeNames={"#s": "status", "#m": "metrics"},
             ExpressionAttributeValues={
                 ":done": "COMPLETED" if plan["validated"] else "FAILED",
                 ":ss": plan["solver_status"],

@@ -38,7 +38,59 @@ class AwsStore {
     this.s3 = new S3Client({ region });
   }
 
-  async putInput(eventId, inputBundle) {
+  async putInput(eventId, inputBundle, expectedVersion) {
+    const now = new Date().toISOString();
+    const params = {
+      TableName: this.tableName,
+      Key: { pk: `EVENT#${eventId}`, sk: 'META' },
+      UpdateExpression:
+        'SET input_version = if_not_exists(input_version, :zero) + :one, ' +
+        'latest_plan_version = if_not_exists(latest_plan_version, :zero), ' +
+        'next_plan_version = if_not_exists(next_plan_version, :zero), ' +
+        'venue_id = :vid, guest_count = :gc, confirmed_count = :cc, updated_at = :now',
+      ExpressionAttributeValues: {
+        ':zero': 0,
+        ':one': 1,
+        ':vid': inputBundle.venue.venue_id,
+        ':gc': inputBundle.guest_count,
+        ':cc': inputBundle.confirmed_count,
+        ':now': now,
+      },
+      ReturnValues: 'ALL_NEW',
+    };
+    if (expectedVersion === 0) {
+      params.ConditionExpression = 'attribute_not_exists(input_version)';
+    } else if (expectedVersion !== undefined) {
+      params.ConditionExpression = 'input_version = :expected';
+      params.ExpressionAttributeValues[':expected'] = expectedVersion;
+    }
+    let res;
+    try {
+      res = await this.doc.send(new UpdateCommand(params));
+    } catch (err) {
+      if (err.name === 'ConditionalCheckFailedException') return null;
+      throw err;
+    }
+    const meta = res.Attributes;
+    const key = `events/${eventId}/inputs/v${meta.input_version}.json`;
+    await this.s3.send(
+      new PutObjectCommand({
+        Bucket: this.bucketName,
+        Key: key,
+        Body: JSON.stringify({
+          guests_csv: inputBundle.guests_csv,
+          venue: inputBundle.venue,
+          relationships: inputBundle.relationships,
+          input_version: meta.input_version,
+          stored_at: now,
+        }),
+        ContentType: 'application/json',
+      })
+    );
+    return { ...meta, event_id: eventId, input_s3_key: key };
+  }
+
+  async resetEvent(eventId, inputBundle) {
     const now = new Date().toISOString();
     const res = await this.doc.send(
       new UpdateCommand({
@@ -46,9 +98,10 @@ class AwsStore {
         Key: { pk: `EVENT#${eventId}`, sk: 'META' },
         UpdateExpression:
           'SET input_version = if_not_exists(input_version, :zero) + :one, ' +
-          'latest_plan_version = if_not_exists(latest_plan_version, :zero), ' +
+          'latest_plan_version = :zero, ' +
           'next_plan_version = if_not_exists(next_plan_version, :zero), ' +
-          'venue_id = :vid, guest_count = :gc, confirmed_count = :cc, updated_at = :now',
+          'venue_id = :vid, guest_count = :gc, confirmed_count = :cc, updated_at = :now ' +
+          'REMOVE approved_plan_version, approved_at',
         ExpressionAttributeValues: {
           ':zero': 0,
           ':one': 1,
@@ -76,7 +129,13 @@ class AwsStore {
         ContentType: 'application/json',
       })
     );
-    return { ...meta, event_id: eventId, input_s3_key: key };
+    return {
+      ...meta,
+      event_id: eventId,
+      approved_plan_version: null,
+      approved_at: null,
+      input_s3_key: key,
+    };
   }
 
   async getEvent(eventId) {

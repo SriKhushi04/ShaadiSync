@@ -26,6 +26,7 @@ function createLambdaRunner({ functionName, region }) {
       mode: job.mode,
       input_version: job.input_version,
       plan_version: job.plan_version,
+      previous_plan_version: job.previous_plan_version || null,
       input_s3_key: job.input_s3_key,
       previous_plan_s3_key: job.previous_plan_s3_key || null,
       time_limit_seconds: options.time_limit_seconds || 20,
