@@ -318,4 +318,123 @@ describe('ShaadiSync API contract', () => {
     expect(rep.json.previous_plan_version).toBe(1);
     expect(dispatched[0].previousPlan.assignments).toEqual({ G1: 'T1', G2: 'T1' });
   });
+
+  test('PUT /events/:id/input accepts relationships: null like the Python solver', async () => {
+    const res = await makeRequest(server, 'PUT', '/events/e-null-rel/input', {
+      ...SAMPLE_INPUT,
+      relationships: null,
+    });
+    expect(res.status).toBe(200);
+    expect(res.json.relationships).toEqual([]);
+  });
+});
+
+describe('ShaadiSync API <-> Python solver end-to-end', () => {
+  let server;
+  let store;
+
+  beforeEach(async () => {
+    store = new MemoryStore();
+    const solverRunner = createLocalSubprocessRunner({ store });
+    server = createApp({ store, solverRunner }).listen(0);
+    await new Promise((r) => server.once('listening', r));
+  });
+
+  afterEach(async () => {
+    await new Promise((r) => server.close(r));
+  });
+
+  async function waitForJob(jobId) {
+    for (let i = 0; i < 150; i++) {
+      const res = await makeRequest(server, 'GET', `/jobs/${jobId}`);
+      if (!['QUEUED', 'RUNNING'].includes(res.json.status)) return res.json;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error(`Timed out waiting for job ${jobId}`);
+  }
+
+  test('optimize -> approve -> late RSVP + cancellation repair -> infeasible repair keeps approved plan', async () => {
+    const baseInput = {
+      guests_csv: [
+        'guest_id,family_id,rsvp,warmth_required,avoid_draught,wheelchair_required,caregiver_id,locked_table,arrival_state',
+        'G1,F1,confirmed,true,true,true,G2,,locked',
+        'G2,F1,confirmed,false,false,false,,,seated',
+        'G3,F2,confirmed,false,false,false,,,checked_in',
+      ].join('\n'),
+      venue: {
+        venue_id: 'v-e2e',
+        heaters: [{ heater_id: 'H1', working: true }],
+        tables: [
+          {
+            table_id: 'T1',
+            x: 10,
+            y: 10,
+            zone: 'warm',
+            capacity: 3,
+            wheelchair_slots: 1,
+            route_verified: true,
+            draught_exposed: false,
+            heater_id: 'H1',
+            active: true,
+            approved: true,
+          },
+        ],
+      },
+      relationships: [],
+    };
+
+    expect((await makeRequest(server, 'PUT', '/events/e2e/input', { ...baseInput, expected_input_version: 0 })).status).toBe(200);
+    const optStart = await makeRequest(server, 'POST', '/events/e2e/optimize', { seed: 42, time_limit_seconds: 15 });
+    expect(optStart.status).toBe(202);
+    const optJob = await waitForJob(optStart.json.job_id);
+    expect(optJob.status).toBe('COMPLETED');
+    expect(optJob.validated).toBe(true);
+    expect(optJob.solver_status).toBe('OPTIMAL');
+
+    const v1 = await makeRequest(server, 'GET', '/events/e2e/plans/latest');
+    expect(Object.keys(v1.json.assignments).sort()).toEqual(['G1', 'G2', 'G3']);
+    expect((await makeRequest(server, 'POST', '/events/e2e/plans/1/approve', {})).status).toBe(200);
+
+    // G3 cancels, late RSVP G4 confirms (fills freed seat; G1 & G2 stay pinned)
+    const disruptedInput = {
+      ...baseInput,
+      expected_input_version: 1,
+      guests_csv: [
+        'guest_id,family_id,rsvp,warmth_required,avoid_draught,wheelchair_required,caregiver_id,locked_table,arrival_state',
+        'G1,F1,confirmed,true,true,true,G2,,locked',
+        'G2,F1,confirmed,false,false,false,,,seated',
+        'G3,F2,cancelled,false,false,false,,,checked_in',
+        'G4,F3,confirmed,false,false,false,,,not_arrived',
+      ].join('\n'),
+    };
+    expect((await makeRequest(server, 'PUT', '/events/e2e/input', disruptedInput)).status).toBe(200);
+    const repStart = await makeRequest(server, 'POST', '/events/e2e/repair', { seed: 42, time_limit_seconds: 15 });
+    expect(repStart.status).toBe(202);
+    const repJob = await waitForJob(repStart.json.job_id);
+    expect(repJob.status).toBe('COMPLETED');
+    expect(repJob.validated).toBe(true);
+
+    const v2 = await makeRequest(server, 'GET', `/events/e2e/plans/${repJob.plan_version}`);
+    expect(Object.keys(v2.json.assignments).sort()).toEqual(['G1', 'G2', 'G4']);
+    expect(v2.json.previous_plan_version).toBe(1);
+    expect(v2.json.metrics.moved_guests).toBe(0);
+    expect(v2.json.metrics.newly_seated_guest_ids).toEqual(['G4']);
+    expect((await makeRequest(server, 'POST', `/events/e2e/plans/${v2.json.plan_version}/approve`, {})).status).toBe(200);
+
+    // Impossible repair (4 confirmed guests vs 3 seats) returns INFEASIBLE + shortages & keeps v2 approved
+    const overbooked = {
+      ...disruptedInput,
+      expected_input_version: 2,
+      guests_csv: disruptedInput.guests_csv + '\nG5,F4,confirmed,false,false,false,,,not_arrived',
+    };
+    expect((await makeRequest(server, 'PUT', '/events/e2e/input', overbooked)).status).toBe(200);
+    const badStart = await makeRequest(server, 'POST', '/events/e2e/repair', { seed: 42, time_limit_seconds: 15 });
+    const badJob = await waitForJob(badStart.json.job_id);
+    expect(badJob.status).toBe('FAILED');
+    expect(badJob.validated).toBe(false);
+    expect(badJob.solver_status).toBe('INFEASIBLE');
+    expect(badJob.shortages.some((s) => s.required === 4 && s.available === 3 && s.short_by === 1)).toBe(true);
+    expect((await makeRequest(server, 'GET', '/events/e2e/plans/approved')).json.plan_version).toBe(v2.json.plan_version);
+    expect((await makeRequest(server, 'GET', '/events/e2e/plans/latest')).json.plan_version).toBe(v2.json.plan_version);
+  }, 30000);
 });

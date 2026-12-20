@@ -177,7 +177,7 @@ function validateEventInput(body) {
     }
     if (g.locked_table && !tables.has(g.locked_table)) throw new Error(g.guest_id + ': unknown locked_table');
   }
-  const relationships = validateRelationships(body.relationships === undefined ? [] : body.relationships, ids);
+  const relationships = validateRelationships(body.relationships == null ? [] : body.relationships, ids);
   return {
     guests_csv: csv,
     guests,
