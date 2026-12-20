@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import Bloom from './Bloom';
 
 export function Brand() {
@@ -29,14 +29,7 @@ const questions = [
 export default function Landing() {
   const story = useRef(null);
   const [index, setIndex] = useState(0);
-  const [reduced, setReduced] = useState(() => sessionStorage.getItem('flower-motion') === 'off' ||
-    (sessionStorage.getItem('flower-motion') !== 'on' && matchMedia('(prefers-reduced-motion: reduce)').matches));
-  useEffect(() => {
-    const media = matchMedia('(prefers-reduced-motion: reduce)');
-    const change = () => setReduced(media.matches);
-    media.addEventListener('change', change);
-    return () => media.removeEventListener('change', change);
-  }, []);
+  const [reduced, setReduced] = useState(() => sessionStorage.getItem('flower-motion') === 'off');
   const go = (n) => {
     const root = story.current;
     const step = (root.offsetHeight - root.firstElementChild.offsetHeight) / 2;
@@ -70,10 +63,10 @@ export default function Landing() {
         <div className="footline">
           <button onClick={() => index === 2 ? document.getElementById('faq').scrollIntoView() : go(index+1)}><Arrow down/>{index === 2 ? 'Common questions' : 'Scroll to explore'}</button>
           <div className="steps">{['The wedding','Seating','Repair'].map((label,i)=><button key={label} aria-label={label} aria-pressed={index===i} onClick={()=>go(i)}><span/></button>)}</div>
-          <button className="motion-control" aria-pressed={!reduced} onClick={() => {
+          <button className="motion-control" onClick={() => {
             sessionStorage.setItem('flower-motion', reduced ? 'on' : 'off');
             setReduced(!reduced);
-          }}>{reduced ? 'Enable particles' : 'Reduce motion'}</button>
+          }}>{reduced ? 'Enable particles' : 'Disable particles'}</button>
         </div>
       </div>
     </div>
