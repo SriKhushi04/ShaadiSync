@@ -48,9 +48,9 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       Description: Async Python 3.12 OR-Tools CP-SAT seating optimiser with independent validator
-      CodeUri: ../
-      Handler: solver.handler.lambda_handler
-      Runtime: python3.12
+      PackageType: Image
+      Architectures:
+        - x86_64
       MemorySize: 2048
       Timeout: 60
       Policies:
@@ -59,7 +59,9 @@ Resources:
         - S3CrudPolicy:
             BucketName: !Ref PlansBucket
     Metadata:
-      BuildMethod: python3.12
+      Dockerfile: Dockerfile
+      DockerContext: ../solver
+      DockerTag: python3.12-v1
 
   ApiHttp:
     Type: AWS::Serverless::HttpApi
@@ -114,6 +116,12 @@ Resources:
             ApiId: !Ref ApiHttp
             Path: /events/{id}/input
             Method: PUT
+        PreviewInput:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ApiHttp
+            Path: /events/{id}/input/preview
+            Method: POST
         Optimize:
           Type: HttpApi
           Properties:
@@ -137,6 +145,12 @@ Resources:
           Properties:
             ApiId: !Ref ApiHttp
             Path: /events/{id}/plans/latest
+            Method: GET
+        GetPlanByVersion:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ApiHttp
+            Path: /events/{id}/plans/{v}
             Method: GET
         ApprovePlan:
           Type: HttpApi
